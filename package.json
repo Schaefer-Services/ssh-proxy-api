@@ -1,0 +1,15 @@
+{
+  "name": "ssh-proxy",
+  "version": "1.0.0",
+  "description": "SSH proxy for LLMs - persistent SSH sessions over HTTP",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "fastify": "^5.0.0",
+    "@fastify/formbody": "^8.0.0",
+    "ssh2": "^1.16.0"
+  }
+}

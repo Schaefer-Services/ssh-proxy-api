@@ -1,0 +1,4 @@
+include:
+  - project: schaeferms/ci-templates
+    ref: main
+    file: /templates/master.yml
