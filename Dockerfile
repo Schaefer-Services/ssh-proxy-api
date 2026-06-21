@@ -1,7 +1,7 @@
 FROM node:22-slim
 
-# Install git for entrypoint git pull
-RUN apt-get update && apt-get install -y --no-install-recommends git \
+# Install git + ca-certificates for entrypoint git pull
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
