@@ -8,8 +8,9 @@ WORKDIR /app
 COPY package.json ./
 RUN npm install --production
 
-COPY server.js entrypoint.sh ./
-RUN chmod +x entrypoint.sh
+COPY server.js ./
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
 
 EXPOSE 12900
 
