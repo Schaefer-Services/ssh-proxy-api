@@ -222,6 +222,7 @@ app.get('/', async (_req, reply) => {
 <body style="background:#0a0c10;color:#e6e9ef;font:15px/1.6 monospace;padding:40px">
 <h1>🔧 SSH Proxy</h1>
 <p>Persistent SSH sessions for LLMs. No more paramiko reinstalls.</p>
+<p>📖 See <a href="/help" style="color:#7c9cff">/help</a> for full API documentation.</p>
 <h2>Quick Start</h2>
 <pre>curl -X POST -H "Authorization: Bearer MIND_KEY" \\
   -H "Content-Type: application/json" \\
@@ -238,6 +239,270 @@ curl -X POST -H "Authorization: Bearer MIND_KEY" \\
 curl -X DELETE -H "Authorization: Bearer MIND_KEY" \\
   https://synapse.schaefer.zone/ssh/SESSION_ID</pre>
 </body></html>`);
+});
+
+// ===== /help Route - Self-Documenting API for LLMs =====
+// Returns full API documentation in HTML, plain text, or JSON format
+app.get('/help', async (req, reply) => {
+  const docs = {
+    service: 'SSH Proxy API',
+    version: '1.0.0',
+    description: 'Persistent SSH sessions for LLMs. No more paramiko reinstalls.',
+    base_url: 'https://synapse.schaefer.zone (via Synapse gateway)',
+    auth: {
+      type: 'Bearer',
+      token: 'Mind Key (verified against Synapse API)',
+      header: 'Authorization: Bearer <MIND_KEY>'
+    },
+    important_notes: [
+      'privateKey must be RAW PEM STRING with real newlines (NOT base64-encoded, NOT \\\\n-escaped)',
+      'Sessions auto-close after 30 min idle',
+      'Output is buffered - poll /ssh/:id/output 2-3s after exec',
+      'All routes (except /health and /help) require Authorization header'
+    ],
+    endpoints: [
+      {
+        method: 'POST',
+        path: '/ssh/new',
+        description: 'Create new SSH session',
+        body: {
+          host: 'string (required) - hostname or IP',
+          port: 'number (default 22) - SSH port',
+          username: 'string (required) - SSH user',
+          privateKey: 'string (required) - RAW PEM private key with real newlines'
+        },
+        response: { status: 'connected', session_id: 'UUID', host: 'string', username: 'string' },
+        example_curl: 'curl -X POST -H "Authorization: Bearer $MIND_KEY" -H "Content-Type: application/json" -d "$(python3 -c \'import json; print(json.dumps({"host":"vps1.schaefer.zone","port":22,"username":"root","privateKey":open("/path/to/key").read()}))\' )" https://synapse.schaefer.zone/ssh/new'
+      },
+      {
+        method: 'POST',
+        path: '/ssh/:id/exec',
+        description: 'Execute command on active session',
+        body: { command: 'string (required) - bash command', timeout: 'number (optional, default 30) - timeout in seconds' },
+        response: { status: 'executing', session_id: 'UUID' },
+        example_curl: 'curl -X POST -H "Authorization: Bearer $MIND_KEY" -H "Content-Type: application/json" -d \'{"command":"hostname; whoami"}\' https://synapse.schaefer.zone/ssh/SESSION_ID/exec'
+      },
+      {
+        method: 'GET',
+        path: '/ssh/:id/output',
+        description: 'Poll command output (call 2-3s after exec)',
+        response: { session_id: 'UUID', output: 'string (stdout+stderr)', exit_code: 'null if running, else number', running: 'boolean' },
+        example_curl: 'sleep 3 && curl -H "Authorization: Bearer $MIND_KEY" https://synapse.schaefer.zone/ssh/SESSION_ID/output'
+      },
+      {
+        method: 'GET',
+        path: '/ssh/sessions',
+        description: 'List all active sessions for this Mind Key',
+        response: { sessions: 'array', count: 'number' },
+        example_curl: 'curl -H "Authorization: Bearer $MIND_KEY" https://synapse.schaefer.zone/ssh/sessions'
+      },
+      {
+        method: 'DELETE',
+        path: '/ssh/:id',
+        description: 'Close SSH session and free resources',
+        response: { status: 'closed', session_id: 'UUID' },
+        example_curl: 'curl -X DELETE -H "Authorization: Bearer $MIND_KEY" https://synapse.schaefer.zone/ssh/SESSION_ID'
+      },
+      {
+        method: 'GET',
+        path: '/health',
+        description: 'Liveness check (no auth required)',
+        response: { status: 'ok' }
+      },
+      {
+        method: 'GET',
+        path: '/help',
+        description: 'This documentation (no auth required)',
+        formats: '?format=text or ?format=json for machine-readable, default HTML'
+      }
+    ],
+    common_errors: {
+      'Cannot parse privateKey: Unsupported key format': 'You sent privateKey as base64. Send it as RAW PEM string.',
+      'All configured authentication methods failed': 'Your privateKey is malformed or wrong. Make sure newlines are real (\\\\n in JSON, not double-escaped).',
+      'session_not_found': 'Session ID is wrong or session already closed (30 min idle timeout).',
+      'invalid_token': 'Mind Key not provided or invalid. Check Authorization header.'
+    },
+    typical_workflow: [
+      '1. POST /ssh/new with privateKey (raw PEM) -> get session_id',
+      '2. POST /ssh/SESSION_ID/exec {"command": "..."} -> start command',
+      '3. sleep 3; GET /ssh/SESSION_ID/output -> get output',
+      '4. Repeat 2-3 for more commands on same session',
+      '5. DELETE /ssh/SESSION_ID -> cleanup'
+    ]
+  };
+
+  // JSON format
+  if (req.query.format === 'json') {
+    return reply.send(docs);
+  }
+
+  // Plain text format (LLM-friendly)
+  if (req.query.format === 'text') {
+    const text = `# SSH Proxy API - Self-Documenting Help
+
+${docs.description}
+
+Base URL: ${docs.base_url}
+Auth: ${docs.auth.header}
+
+## IMPORTANT NOTES
+${docs.important_notes.map(n => '- ' + n).join('\n')}
+
+## ENDPOINTS
+
+${docs.endpoints.map(e => `### ${e.method} ${e.path}
+${e.description}
+
+${e.body ? 'Body:\n' + Object.entries(e.body).map(([k,v]) => `  - ${k}: ${v}`).join('\n') : ''}
+
+${e.response ? 'Response:\n  ' + JSON.stringify(e.response) : ''}
+
+Example:
+  ${e.example_curl}
+`).join('\n')}
+
+## COMMON ERRORS
+${Object.entries(docs.common_errors).map(([k,v]) => `- "${k}": ${v}`).join('\n')}
+
+## TYPICAL WORKFLOW
+${docs.typical_workflow.join('\n')}
+`;
+    return reply.type('text/plain').send(text);
+  }
+
+  // Default: HTML version
+  reply.type('text/html').send(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SSH Proxy API · Help</title>
+<style>
+  :root { --bg:#0a0c10; --fg:#e6e9ef; --muted:#8b94a3; --acc:#7c9cff; --acc2:#4ade80; --warn:#fbbf24; --err:#f87171; --code:#141923; }
+  * { box-sizing: border-box; }
+  body { background: var(--bg); color: var(--fg); font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 1000px; margin: 0 auto; padding: 40px 20px; }
+  h1 { font-size: 2rem; margin: 0 0 8px; }
+  h2 { font-size: 1.3rem; margin: 32px 0 12px; color: var(--acc); border-bottom: 1px solid #232834; padding-bottom: 6px; }
+  h3 { font-size: 1rem; margin: 24px 0 8px; color: var(--fg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  code { background: var(--code); padding: 2px 6px; border-radius: 4px; color: #d6deeb; font-size: 0.92em; }
+  pre { background: var(--code); padding: 16px; border-radius: 8px; overflow-x: auto; border: 1px solid #232834; }
+  pre code { background: transparent; padding: 0; }
+  .warn { border-left: 4px solid var(--warn); padding: 12px 16px; background: rgba(251,191,36,0.08); border-radius: 0 8px 8px 0; margin: 16px 0; }
+  .ok { border-left: 4px solid var(--acc2); padding: 12px 16px; background: rgba(74,222,128,0.08); border-radius: 0 8px 8px 0; margin: 16px 0; }
+  .err { border-left: 4px solid var(--err); padding: 12px 16px; background: rgba(248,113,113,0.08); border-radius: 0 8px 8px 0; margin: 16px 0; }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; }
+  th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid #1f242f; }
+  th { color: var(--muted); font-weight: 600; font-size: 0.85em; text-transform: uppercase; letter-spacing: 0.05em; }
+  .method { display: inline-block; min-width: 56px; padding: 2px 8px; border-radius: 4px; font-size: 0.8em; font-weight: 600; text-align: center; }
+  .GET { background: #1f3a2a; color: #6ee787; }
+  .POST { background: #3a2f1f; color: #ffb45c; }
+  .DELETE { background: #3a1a1a; color: #f87171; }
+  .muted { color: var(--muted); }
+  a { color: var(--acc); }
+</style>
+</head>
+<body>
+
+<h1>🔧 SSH Proxy API</h1>
+<p class="muted">Persistent SSH sessions for LLMs. No more paramiko reinstalls.</p>
+
+<div class="warn">
+<strong>⚠️ Important:</strong> <code>privateKey</code> must be a <strong>RAW PEM string with real newlines</strong>.
+Not base64-encoded, not <code>\\n</code>-escaped. Use <code>json.dumps()</code> in Python to properly serialize.
+</div>
+
+<h2>Quick Start (3 Steps)</h2>
+
+<h3>1. Create Session</h3>
+<pre><code>curl -X POST -H "Authorization: Bearer $MIND_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d "$(python3 -c 'import json; print(json.dumps({"host":"vps1.schaefer.zone","port":22,"username":"root","privateKey":open("/path/to/key").read()}))')" \\
+  https://synapse.schaefer.zone/ssh/new
+
+# Response: {"status":"connected","session_id":"UUID","host":"...","username":"..."}</code></pre>
+
+<h3>2. Execute Commands</h3>
+<pre><code>curl -X POST -H "Authorization: Bearer $MIND_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"command":"hostname; whoami; ls -la /root"}' \\
+  https://synapse.schaefer.zone/ssh/SESSION_ID/exec
+
+# Wait 2-3 seconds, then poll output:
+sleep 3
+curl -H "Authorization: Bearer $MIND_KEY" \\
+  https://synapse.schaefer.zone/ssh/SESSION_ID/output</code></pre>
+
+<h3>3. Close Session</h3>
+<pre><code>curl -X DELETE -H "Authorization: Bearer $MIND_KEY" \\
+  https://synapse.schaefer.zone/ssh/SESSION_ID</code></pre>
+
+<h2>API Endpoints</h2>
+<table>
+  <tr><th>Method</th><th>Path</th><th>Description</th></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/ssh/new</code></td><td>Create new SSH session</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/ssh/:id/exec</code></td><td>Execute command</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/ssh/:id/output</code></td><td>Poll output (after 2-3s)</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/ssh/sessions</code></td><td>List active sessions</td></tr>
+  <tr><td><span class="method DELETE">DELETE</span></td><td><code>/ssh/:id</code></td><td>Close session</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/health</code></td><td>Liveness check (no auth)</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/help</code></td><td>This page (no auth)</td></tr>
+</table>
+
+<h2>Authentication</h2>
+<p>Every request (except <code>/health</code> and <code>/help</code>) requires:</p>
+<pre><code>Authorization: Bearer &lt;MIND_KEY&gt;</code></pre>
+<p class="muted">Mind Key is verified against Synapse API. Get yours at <a href="https://synapse.schaefer.zone">synapse.schaefer.zone</a>.</p>
+
+<h2>POST /ssh/new - Body</h2>
+<table>
+  <tr><th>Field</th><th>Type</th><th>Required</th><th>Description</th></tr>
+  <tr><td><code>host</code></td><td>string</td><td>✅</td><td>Hostname or IP</td></tr>
+  <tr><td><code>port</code></td><td>number</td><td>❌ (default 22)</td><td>SSH port</td></tr>
+  <tr><td><code>username</code></td><td>string</td><td>✅</td><td>SSH username</td></tr>
+  <tr><td><code>privateKey</code></td><td>string</td><td>✅</td><td><strong>RAW PEM</strong> private key (with real newlines)</td></tr>
+</table>
+
+<h2>Common Errors</h2>
+<div class="err">
+<strong>"Cannot parse privateKey: Unsupported key format"</strong><br>
+You sent <code>privateKey</code> as base64. Send it as <strong>RAW PEM string</strong>.
+</div>
+<div class="err">
+<strong>"All configured authentication methods failed"</strong><br>
+Your <code>privateKey</code> is malformed or wrong. Make sure newlines are real.
+</div>
+<div class="err">
+<strong>"session_not_found"</strong><br>
+Session ID is wrong or session already closed (30 min idle timeout).
+</div>
+
+<h2>Typical Workflow</h2>
+<ol>
+  <li><code>POST /ssh/new</code> with <code>privateKey</code> (raw PEM) → get <code>session_id</code></li>
+  <li><code>POST /ssh/SESSION_ID/exec</code> <code>{"command":"..."}</code> → start command</li>
+  <li><code>sleep 3; GET /ssh/SESSION_ID/output</code> → get output</li>
+  <li>Repeat 2-3 for more commands on same session</li>
+  <li><code>DELETE /ssh/SESSION_ID</code> → cleanup</li>
+</ol>
+
+<div class="ok">
+<strong>💡 Tip:</strong> Reuse the same session for multiple commands. Don't create a new session per command.
+</div>
+
+<h2>Alternative Formats</h2>
+<p>This help page is also available as:</p>
+<ul>
+  <li><a href="/help?format=text"><code>/help?format=text</code></a> - Plain text (LLM-friendly)</li>
+  <li><a href="/help?format=json"><code>/help?format=json</code></a> - JSON (machine-readable)</li>
+</ul>
+
+<p class="muted" style="margin-top: 60px; padding-top: 20px; border-top: 1px solid #232834;">
+🔧 SSH Proxy API · Built by Super Z (Z.ai) for Michael Schäfer · 2026
+</p>
+
+</body>
+</html>`);
 });
 
 app.listen({ host: HOST, port: PORT }).then(() => {
