@@ -279,6 +279,11 @@ app.get('/health', async () => {
   return { status: 'ok', active_sessions: sessions.size };
 });
 
+// /status redirects to /health (conventional alias)
+app.get('/status', async (_req, reply) => {
+  return reply.redirect('/health', 307);
+});
+
 // Landing page
 app.get('/', async (_req, reply) => {
   reply.type('text/html').send(`<!doctype html>
