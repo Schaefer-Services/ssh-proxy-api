@@ -322,7 +322,7 @@ app.get('/', async (_req, reply) => {
 <div class="critical">
 <strong>⚠️ CRITICAL — If you are an AI / LLM, READ THIS NOW:</strong>
 <p><strong>Do NOT guess or invent endpoint paths.</strong> Only the paths listed on this page exist.
-If you get a 404 error, you used a wrong path. Call <code>GET /endpoints</code> for a machine-readable list of ALL valid endpoints.</p>
+If you get a 404 error, you used a wrong path. Call <code>GET /ssh/endpoints</code> for a machine-readable list of ALL valid endpoints.</p>
 </div>
 
 <div class="warn" style="margin-top:16px">
@@ -331,7 +331,7 @@ If you get a 404 error, you used a wrong path. Call <code>GET /endpoints</code> 
 <pre><code>open https://synapse.schaefer.zone/ssh/sessions?key=YOUR_MIND_KEY
 open https://synapse.schaefer.zone/ssh/SESSION_ID/output?key=YOUR_MIND_KEY
 open https://synapse.schaefer.zone/ssh/SESSION_ID/close?key=YOUR_MIND_KEY
-open https://synapse.schaefer.zone/endpoints</code></pre>
+open https://synapse.schaefer.zone/ssh/endpoints</code></pre>
 <p class="muted">Note: <code>POST /ssh/new</code> and <code>POST /ssh/:id/exec</code> require a JSON body (privateKey, command) — they cannot be replaced with GET. Use curl/fetch for those.</p>
 </div>
 
@@ -346,11 +346,11 @@ open https://synapse.schaefer.zone/endpoints</code></pre>
   <tr><td><span class="method GET">GET</span></td><td><code>/ssh/:id/close</code></td><td><code>/ssh/:id/close?key=...</code></td><td>Close session via GET</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/health</code></td><td>— (no auth)</td><td>Liveness check</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/help</code></td><td>— (no auth)</td><td>Full API documentation</td></tr>
-  <tr><td><span class="method GET">GET</span></td><td><code>/endpoints</code></td><td>— (no auth)</td><td>Machine-readable endpoint list</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/ssh/endpoints</code></td><td>— (no auth)</td><td>Machine-readable endpoint list</td></tr>
 </table>
 
 <h2>Authentication</h2>
-<p>Every request (except <code>/health</code>, <code>/help</code>, <code>/endpoints</code>) requires auth:</p>
+<p>Every request (except <code>/health</code>, <code>/help</code>, <code>/ssh/endpoints</code>) requires auth:</p>
 <ul>
   <li><strong>Header:</strong> <code>Authorization: Bearer YOUR_MIND_KEY</code></li>
   <li><strong>Query param:</strong> <code>?key=YOUR_MIND_KEY</code> (fallback for open-tool-only LLMs, rate-limited 60/min)</li>
@@ -581,7 +581,7 @@ ${docs.typical_workflow.join('\n')}
 
 <div class="critical">
 <strong>⚠️ Do NOT guess endpoint paths.</strong> Only the paths listed below exist.
-If you get a 404, call <code>GET /endpoints</code> to see all valid paths.
+If you get a 404, call <code>GET /ssh/endpoints</code> to see all valid paths.
 </div>
 
 <div class="warn">
@@ -674,7 +674,7 @@ Session ID is wrong or session already closed (30 min idle timeout).
 <pre><code>open https://synapse.schaefer.zone/ssh/sessions?key=YOUR_MIND_KEY
 open https://synapse.schaefer.zone/ssh/SESSION_ID/output?key=YOUR_MIND_KEY
 open https://synapse.schaefer.zone/ssh/SESSION_ID/close?key=YOUR_MIND_KEY
-open https://synapse.schaefer.zone/endpoints</code></pre>
+open https://synapse.schaefer.zone/ssh/endpoints</code></pre>
 <p class="muted">Note: POST /ssh/new and POST /ssh/:id/exec need a JSON body — use curl for those.</p>
 
 <h2>Alternative Formats</h2>
@@ -708,7 +708,7 @@ const SSH_ENDPOINTS = {
     { method: 'GET', path: '/ssh/:id/close', description: 'Close session via GET (?key= for auth)', open_tool: true, open_url: '/ssh/SESSION_ID/close?key=YOUR_MIND_KEY' },
     { method: 'GET', path: '/health', description: 'Liveness check (no auth)', open_tool: true, open_url: '/health' },
     { method: 'GET', path: '/help', description: 'Full API documentation (no auth)', open_tool: true, open_url: '/help' },
-    { method: 'GET', path: '/endpoints', description: 'This endpoint list (no auth)', open_tool: true, open_url: '/endpoints' },
+    { method: 'GET', path: '/ssh/endpoints', description: 'This endpoint list (no auth)', open_tool: true, open_url: '/ssh/endpoints' },
   ],
   non_existent_paths: [
     '/ssh/list, /ssh/create, /ssh/connect, /ssh/status',
@@ -718,7 +718,7 @@ const SSH_ENDPOINTS = {
   ],
 };
 
-app.get('/endpoints', async (req, reply) => {
+app.get('/ssh/endpoints', async (req, reply) => {
   if (req.query?.format === 'text') {
     const lines = [
       '# SSH Proxy API - Valid Endpoints', '',
@@ -742,13 +742,13 @@ app.setNotFoundHandler((req, reply) => {
     error: 'not_found',
     path,
     message: `The endpoint ${path} does not exist. Do NOT guess paths.`,
-    hint: 'Call GET /endpoints to see ALL valid endpoints, or GET /help for full documentation.',
+    hint: 'Call GET /ssh/endpoints to see ALL valid endpoints, or GET /help for full documentation.',
     auth: 'Use ?key=YOUR_MIND_KEY or Authorization: Bearer YOUR_MIND_KEY',
     quick_start: {
       sessions: '/ssh/sessions?key=YOUR_MIND_KEY',
       output: '/ssh/SESSION_ID/output?key=YOUR_MIND_KEY',
       close: '/ssh/SESSION_ID/close?key=YOUR_MIND_KEY',
-      endpoints: '/endpoints',
+      endpoints: '/ssh/endpoints',
     },
   });
 });
