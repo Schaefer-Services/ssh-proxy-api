@@ -23,18 +23,58 @@ setInterval(() => {
   }
 }, 60_000);
 
+// Rate limiter for query-param auth (in-memory, per IP)
+const qpRateLimit = new Map();
+const QP_RATE_LIMIT = 60;
+const QP_RATE_WINDOW = 60_000;
+
+function checkQpRateLimit(ip) {
+  const now = Date.now();
+  const entry = qpRateLimit.get(ip);
+  if (!entry || now > entry.resetAt) {
+    qpRateLimit.set(ip, { count: 1, resetAt: now + QP_RATE_WINDOW });
+    return true;
+  }
+  entry.count++;
+  return entry.count <= QP_RATE_LIMIT;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, entry] of qpRateLimit) {
+    if (now > entry.resetAt) qpRateLimit.delete(ip);
+  }
+}, 300_000);
+
 // Auth: Mind Key check against Synapse API
+// Supports: Authorization header (Bearer) OR query parameter (?key=MIND_KEY)
 async function authMindKey(req, reply) {
+  let mindKey = null;
+
+  // 1. Try Authorization header (preferred)
   const auth = req.headers.authorization || '';
   const m = auth.match(/^Bearer\s+(.+)$/i);
-  if (!m) {
-    reply.code(401).send({ error: 'unauthorized' });
+  if (m) mindKey = m[1];
+
+  // 2. Fallback: query parameter ?key=MIND_KEY (for open-tool-only LLMs like DeepSeek)
+  if (!mindKey && req.query?.key) {
+    const ip = req.ip || 'unknown';
+    if (!checkQpRateLimit(ip)) {
+      reply.code(429).send({ error: 'rate_limited', message: 'Too many requests with query-param auth.' });
+      return false;
+    }
+    mindKey = req.query.key;
+  }
+
+  if (!mindKey) {
+    reply.code(401).send({ error: 'unauthorized', message: 'Use Authorization header or ?key=YOUR_MIND_KEY' });
     return false;
   }
+
   // Verify against Synapse API
   try {
     const res = await fetch('https://synapse.schaefer.zone/memory/stats', {
-      headers: { 'Authorization': `Bearer ${m[1]}` },
+      headers: { 'Authorization': `Bearer ${mindKey}` },
     });
     if (!res.ok) {
       reply.code(401).send({ error: 'invalid_mind_key' });
@@ -211,6 +251,29 @@ app.delete('/ssh/:id', async (req, reply) => {
   return reply.send({ status: 'disconnected', session_id: id });
 });
 
+// ===================================================================
+// GET-based alternatives for LLMs without POST/DELETE capability
+// (e.g. DeepSeek "open" tool — can only open URLs, no custom headers)
+// These endpoints use ?key=MIND_KEY for auth and query params for data.
+// All original POST/DELETE endpoints remain fully functional.
+// ===================================================================
+
+// GET /ssh/sessions - Already exists above, ?key= works via authMindKey
+
+// GET /ssh/:id/close – Close session via GET (alternative to DELETE /ssh/:id)
+app.get('/ssh/:id/close', async (req, reply) => {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const { id } = req.params;
+  const sess = sessions.get(id);
+  if (!sess) return reply.code(404).send({ error: 'session_not_found' });
+
+  try { sess.client.end(); } catch {}
+  sessions.delete(id);
+  return reply.send({ status: 'disconnected', session_id: id });
+});
+
 // Health
 app.get('/health', async () => {
   return { status: 'ok', active_sessions: sessions.size };
@@ -238,6 +301,12 @@ curl -X POST -H "Authorization: Bearer MIND_KEY" \\
 # Close session
 curl -X DELETE -H "Authorization: Bearer MIND_KEY" \\
   https://synapse.schaefer.zone/ssh/SESSION_ID</pre>
+<h2>🔧 Limited HTTP Tools (DeepSeek etc.)</h2>
+<p>If your tool can only open URLs, add <code>?key=YOUR_MIND_KEY</code> to authenticate.</p>
+<pre>open https://synapse.schaefer.zone/ssh/sessions?key=YOUR_MIND_KEY
+open https://synapse.schaefer.zone/ssh/SESSION_ID/output?key=YOUR_MIND_KEY
+open https://synapse.schaefer.zone/ssh/SESSION_ID/close?key=YOUR_MIND_KEY</pre>
+<p style="color:#8b94a3">Note: POST /ssh/new and POST /ssh/:id/exec need a JSON body (privateKey, command) — use curl for those.</p>
 </body></html>`);
 });
 
@@ -246,19 +315,21 @@ curl -X DELETE -H "Authorization: Bearer MIND_KEY" \\
 app.get('/help', async (req, reply) => {
   const docs = {
     service: 'SSH Proxy API',
-    version: '1.0.0',
+    version: '1.1.0',
     description: 'Persistent SSH sessions for LLMs. No more paramiko reinstalls.',
     base_url: 'https://synapse.schaefer.zone (via Synapse gateway)',
     auth: {
       type: 'Bearer',
       token: 'Mind Key (verified against Synapse API)',
-      header: 'Authorization: Bearer <MIND_KEY>'
+      header: 'Authorization: Bearer <MIND_KEY>',
+      query_param: '?key=MIND_KEY (fallback for open-tool-only LLMs, rate-limited 60/min)'
     },
     important_notes: [
       'privateKey must be RAW PEM STRING with real newlines (NOT base64-encoded, NOT \\\\n-escaped)',
       'Sessions auto-close after 30 min idle',
       'Output is buffered - poll /ssh/:id/output 2-3s after exec',
-      'All routes (except /health and /help) require Authorization header'
+      'All routes (except /health and /help) require Authorization header',
+      'Query-param auth: add ?key=MIND_KEY to any URL if you cannot set headers (e.g. DeepSeek open tool)'
     ],
     endpoints: [
       {
@@ -305,6 +376,12 @@ app.get('/help', async (req, reply) => {
       },
       {
         method: 'GET',
+        path: '/ssh/:id/close?key=...',
+        description: 'Close session via GET (alternative to DELETE /ssh/:id)',
+        example_curl: 'curl "https://synapse.schaefer.zone/ssh/SESSION_ID/close?key=$MIND_KEY"'
+      },
+      {
+        method: 'GET',
         path: '/health',
         description: 'Liveness check (no auth required)',
         response: { status: 'ok' }
@@ -327,7 +404,12 @@ app.get('/help', async (req, reply) => {
       '2. POST /ssh/SESSION_ID/exec {"command": "..."} -> start command',
       '3. sleep 3; GET /ssh/SESSION_ID/output -> get output',
       '4. Repeat 2-3 for more commands on same session',
-      '5. DELETE /ssh/SESSION_ID -> cleanup'
+      '5. DELETE /ssh/SESSION_ID -> cleanup',
+      '',
+      'Open-tool workflow (DeepSeek etc.):',
+      '1. POST /ssh/new with privateKey (needs curl/fetch - cannot use open tool)',
+      '2. GET /ssh/SESSION_ID/output?key=MIND_KEY → poll output',
+      '3. GET /ssh/SESSION_ID/close?key=MIND_KEY → cleanup'
     ]
   };
 
@@ -344,6 +426,7 @@ ${docs.description}
 
 Base URL: ${docs.base_url}
 Auth: ${docs.auth.header}
+      ${docs.auth.query_param}
 
 ## IMPORTANT NOTES
 ${docs.important_notes.map(n => '- ' + n).join('\n')}
@@ -445,6 +528,7 @@ curl -H "Authorization: Bearer $MIND_KEY" \\
   <tr><td><span class="method GET">GET</span></td><td><code>/ssh/:id/output</code></td><td>Poll output (after 2-3s)</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/ssh/sessions</code></td><td>List active sessions</td></tr>
   <tr><td><span class="method DELETE">DELETE</span></td><td><code>/ssh/:id</code></td><td>Close session</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/ssh/:id/close?key=...</code></td><td>Close session via GET (DeepSeek etc.)</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/health</code></td><td>Liveness check (no auth)</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/help</code></td><td>This page (no auth)</td></tr>
 </table>
@@ -452,6 +536,7 @@ curl -H "Authorization: Bearer $MIND_KEY" \\
 <h2>Authentication</h2>
 <p>Every request (except <code>/health</code> and <code>/help</code>) requires:</p>
 <pre><code>Authorization: Bearer &lt;MIND_KEY&gt;</code></pre>
+<p>Or use query param: <code>?key=YOUR_MIND_KEY</code> (fallback for open-tool-only LLMs, rate-limited 60/min)</p>
 <p class="muted">Mind Key is verified against Synapse API. Get yours at <a href="https://synapse.schaefer.zone">synapse.schaefer.zone</a>.</p>
 
 <h2>POST /ssh/new - Body</h2>
@@ -489,6 +574,13 @@ Session ID is wrong or session already closed (30 min idle timeout).
 <div class="ok">
 <strong>💡 Tip:</strong> Reuse the same session for multiple commands. Don't create a new session per command.
 </div>
+
+<h2>🔧 Limited HTTP Tools (DeepSeek etc.)</h2>
+<p>If your tool can only open URLs, add <code>?key=YOUR_MIND_KEY</code> to authenticate.</p>
+<pre><code>open https://synapse.schaefer.zone/ssh/sessions?key=YOUR_MIND_KEY
+open https://synapse.schaefer.zone/ssh/SESSION_ID/output?key=YOUR_MIND_KEY
+open https://synapse.schaefer.zone/ssh/SESSION_ID/close?key=YOUR_MIND_KEY</code></pre>
+<p class="muted">Note: POST /ssh/new and POST /ssh/:id/exec need a JSON body (privateKey, command) — use curl for those.</p>
 
 <h2>Alternative Formats</h2>
 <p>This help page is also available as:</p>
