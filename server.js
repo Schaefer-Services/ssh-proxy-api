@@ -11,6 +11,19 @@ const HOST = '0.0.0.0';
 // Session store: session_id → { client, stream, output buffer, created_at }
 const sessions = new Map();
 
+// Exec store: exec_id → { session_id, command, output, status, exitCode, startedAt, completedAt, timedOut }
+const execs = new Map();
+
+// Cleanup old exec results (keep last 100 per session, max 1h old)
+setInterval(() => {
+  const now = Date.now();
+  for (const [execId, exec] of execs) {
+    if (exec.completedAt && now - exec.completedAt > 3600_000) {
+      execs.delete(execId);
+    }
+  }
+}, 300_000);
+
 // Cleanup idle sessions (30 min)
 setInterval(() => {
   const now = Date.now();
@@ -142,8 +155,9 @@ app.post('/ssh/new', async (req, reply) => {
   }
 });
 
-// POST /ssh/:id/exec – Execute a command
+// POST /ssh/:id/exec – Execute a command (ASYNC)
 // Body: { command, timeout? }
+// Returns immediately with exec_id. Poll GET /ssh/:id/exec/:exec_id for results.
 app.post('/ssh/:id/exec', async (req, reply) => {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
@@ -151,56 +165,113 @@ app.post('/ssh/:id/exec', async (req, reply) => {
   const { id } = req.params;
   const sess = sessions.get(id);
   if (!sess) return reply.code(404).send({ error: 'session_not_found' });
-  if (sess.busy) return reply.code(409).send({ error: 'session_busy', message: 'A command is already running. Poll /ssh/' + id + '/output for results.' });
+  if (sess.busy) return reply.code(409).send({ error: 'session_busy', message: 'A command is already running. Poll GET /ssh/' + id + '/output for results.' });
 
   const body = req.body || {};
   const { command } = body;
   if (!command) return reply.code(400).send({ error: 'missing_command' });
 
-  const timeout = parseInt(body.timeout || '30', 10); // seconds
+  const timeout = parseInt(body.timeout || '300', 10); // default 5min, was 30s
+  const execId = crypto.randomUUID();
+
+  // Create exec record
+  const execRecord = {
+    exec_id: execId,
+    session_id: id,
+    command,
+    output: '',
+    status: 'running',
+    exitCode: null,
+    startedAt: Date.now(),
+    completedAt: null,
+    timedOut: false,
+  };
+  execs.set(execId, execRecord);
+
   sess.busy = true;
   sess.output = '';
   sess.lastActivity = Date.now();
 
-  try {
-    const result = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        resolve({ stdout: sess.output, exitCode: -1, timedOut: true });
-      }, timeout * 1000);
-
-      sess.client.exec(command, (err, stream) => {
-        if (err) {
-          clearTimeout(timer);
-          sess.busy = false;
-          return reject(err);
-        }
-
-        stream.on('data', (data) => {
-          sess.output += data.toString();
-        });
-        stream.stderr.on('data', (data) => {
-          sess.output += data.toString();
-        });
-        stream.on('close', (code) => {
-          clearTimeout(timer);
-          sess.busy = false;
-          resolve({ stdout: sess.output, exitCode: code, timedOut: false });
-        });
-      });
-    });
-
-    return reply.send({
-      status: 'completed',
-      session_id: id,
-      command,
-      output: result.stdout,
-      exit_code: result.exitCode,
-      timed_out: result.timedOut,
-    });
-  } catch (e) {
+  // Start execution in background (non-blocking)
+  const timer = setTimeout(() => {
+    execRecord.status = 'completed';
+    execRecord.exitCode = -1;
+    execRecord.timedOut = true;
+    execRecord.completedAt = Date.now();
+    execRecord.output = sess.output;
     sess.busy = false;
-    return reply.code(500).send({ error: 'exec_failed', message: e.message });
-  }
+    app.log.info({ execId, sessionId: id }, 'exec timed out');
+  }, timeout * 1000);
+
+  sess.client.exec(command, (err, stream) => {
+    if (err) {
+      clearTimeout(timer);
+      execRecord.status = 'failed';
+      execRecord.output = err.message;
+      execRecord.completedAt = Date.now();
+      sess.busy = false;
+      app.log.error({ execId, err: err.message }, 'exec failed');
+      return;
+    }
+
+    stream.on('data', (data) => {
+      const text = data.toString();
+      sess.output += text;
+      execRecord.output += text;
+    });
+    stream.stderr.on('data', (data) => {
+      const text = data.toString();
+      sess.output += text;
+      execRecord.output += text;
+    });
+    stream.on('close', (code) => {
+      clearTimeout(timer);
+      execRecord.status = 'completed';
+      execRecord.exitCode = code;
+      execRecord.completedAt = Date.now();
+      execRecord.output = sess.output;
+      sess.busy = false;
+      app.log.info({ execId, sessionId: id, exitCode: code }, 'exec completed');
+    });
+  });
+
+  // Return immediately with exec_id
+  return reply.send({
+    status: 'running',
+    exec_id: execId,
+    session_id: id,
+    command,
+    message: `Poll GET /ssh/${id}/exec/${execId} for results`,
+  });
+});
+
+// GET /ssh/:id/exec/:execId – Poll exec status and output (ASYNC)
+// Returns: { status: running|completed|failed, output, exit_code, timed_out }
+app.get('/ssh/:id/exec/:execId', async (req, reply) => {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const { id, execId } = req.params;
+  const exec = execs.get(execId);
+  if (!exec) return reply.code(404).send({ error: 'exec_not_found', message: 'Exec ID not found or expired' });
+  if (exec.session_id !== id) return reply.code(404).send({ error: 'exec_not_found', message: 'Exec does not belong to this session' });
+
+  // Update session activity
+  const sess = sessions.get(id);
+  if (sess) sess.lastActivity = Date.now();
+
+  return reply.send({
+    exec_id: execId,
+    session_id: id,
+    status: exec.status,           // running | completed | failed
+    command: exec.command,
+    output: exec.output,           // partial output if still running, full output if done
+    exit_code: exec.exitCode,
+    timed_out: exec.timedOut,
+    started_at: exec.startedAt,
+    completed_at: exec.completedAt,
+    duration_ms: exec.completedAt ? exec.completedAt - exec.startedAt : Date.now() - exec.startedAt,
+  });
 });
 
 // GET /ssh/:id/output – Get current output (for long-running commands)
