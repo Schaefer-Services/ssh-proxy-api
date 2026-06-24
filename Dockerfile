@@ -12,6 +12,9 @@ COPY server.js ./
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
+# Create data directory for SSH targets (ssh_targets.json)
+RUN mkdir -p /app/data
+
 EXPOSE 12900
 
 ENTRYPOINT ["/entrypoint.sh"]

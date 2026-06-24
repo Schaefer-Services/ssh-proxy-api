@@ -1,6 +1,9 @@
 import Fastify from 'fastify';
 import formbody from '@fastify/formbody';
 import { Client } from 'ssh2';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const app = Fastify({ logger: { level: 'info' } });
 app.register(formbody);
@@ -343,6 +346,291 @@ app.get('/ssh/:id/close', async (req, reply) => {
   try { sess.client.end(); } catch {}
   sessions.delete(id);
   return reply.send({ status: 'disconnected', session_id: id });
+});
+
+// ============================================================================
+// SSH TARGET PRE-REGISTRATION (Security enhancement)
+// ============================================================================
+// Instead of sending privateKey on every /ssh/new call (which exposes the key
+// in API requests, logs, and memory), pre-registered targets store their
+// credentials in a local JSON file (/app/data/ssh_targets.json) keyed by name.
+//
+// LLMs then connect via:
+//   POST /ssh/connect { target: "vps1" }
+// instead of:
+//   POST /ssh/new { host: "...", username: "...", privateKey: "..." }
+//
+// The old /ssh/new endpoint is DEPRECATED but still works (backward compat).
+// New code should use /ssh/targets + /ssh/connect instead.
+//
+// Storage format (ssh_targets.json):
+//   {
+//     "vps1": {
+//       "host": "vps1.schaefer.zone",
+//       "port": 22,
+//       "username": "root",
+//       "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\n...",
+//       "password": null,
+//       "created_at": 1782326400,
+//       "updated_at": 1782326400
+//     }
+//   }
+// ============================================================================
+
+const TARGETS_FILE = process.env.SSH_TARGETS_FILE || '/app/data/ssh_targets.json';
+let targetsCache = null;
+
+function loadTargets() {
+  try {
+    if (!fs.existsSync(TARGETS_FILE)) {
+      // Ensure parent dir exists
+      fs.mkdirSync(path.dirname(TARGETS_FILE), { recursive: true });
+      fs.writeFileSync(TARGETS_FILE, '{}');
+      return {};
+    }
+    const content = fs.readFileSync(TARGETS_FILE, 'utf-8');
+    return JSON.parse(content);
+  } catch (e) {
+    app.log.error({ err: e.message }, 'Failed to load SSH targets file');
+    return {};
+  }
+}
+
+function saveTargets(targets) {
+  try {
+    fs.mkdirSync(path.dirname(TARGETS_FILE), { recursive: true });
+    // Write atomically: write to .tmp, then rename
+    const tmpFile = TARGETS_FILE + '.tmp';
+    fs.writeFileSync(tmpFile, JSON.stringify(targets, null, 2));
+    fs.renameSync(tmpFile, TARGETS_FILE);
+    targetsCache = targets;
+  } catch (e) {
+    app.log.error({ err: e.message }, 'Failed to save SSH targets file');
+  }
+}
+
+function getTargets() {
+  if (!targetsCache) targetsCache = loadTargets();
+  return targetsCache;
+}
+
+// POST /ssh/targets — Register a new SSH target (saves credentials locally)
+// Body: { name, host, port?, username, privateKey?, password? }
+app.post('/ssh/targets', async (req, reply) => {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const body = req.body || {};
+  const { name, host, port = 22, username, privateKey, password } = body;
+
+  if (!name || !host || !username) {
+    return reply.code(400).send({ error: 'missing_fields', required: ['name', 'host', 'username'] });
+  }
+  if (!privateKey && !password) {
+    return reply.code(400).send({ error: 'missing_auth', message: 'Provide privateKey or password' });
+  }
+  if (!/^[a-zA-Z0-9_-]+$/.test(name) || name.length > 64) {
+    return reply.code(400).send({ error: 'invalid_name', message: 'Name must be [a-zA-Z0-9_-], max 64 chars' });
+  }
+
+  const targets = getTargets();
+  const now = Math.floor(Date.now() / 1000);
+  const existing = targets[name];
+
+  targets[name] = {
+    host,
+    port: parseInt(port, 10),
+    username,
+    privateKey: privateKey || null,
+    password: password || null,
+    created_at: existing?.created_at || now,
+    updated_at: now,
+  };
+  saveTargets(targets);
+
+  app.log.info({ target: name, host, username, action: existing ? 'updated' : 'created' }, 'SSH target registered');
+  return reply.code(201).send({
+    status: existing ? 'updated' : 'created',
+    target: name,
+    host,
+    port: parseInt(port, 10),
+    username,
+    message: 'Target credentials stored locally. Use POST /ssh/connect { target: "' + name + '" } to connect.',
+  });
+});
+
+// GET /ssh/targets — List all registered SSH targets (without credentials)
+app.get('/ssh/targets', async (req, reply) => {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const targets = getTargets();
+  const list = Object.entries(targets).map(([name, t]) => ({
+    name,
+    host: t.host,
+    port: t.port,
+    username: t.username,
+    auth_method: t.privateKey ? 'privateKey' : (t.password ? 'password' : 'none'),
+    created_at: t.created_at,
+    updated_at: t.updated_at,
+  }));
+
+  return { targets: list, count: list.length };
+});
+
+// GET /ssh/targets/:name — Get one target (without credentials)
+app.get('/ssh/targets/:name', async (req, reply) => {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const targets = getTargets();
+  const t = targets[req.params.name];
+  if (!t) return reply.code(404).send({ error: 'target_not_found' });
+
+  return {
+    name: req.params.name,
+    host: t.host,
+    port: t.port,
+    username: t.username,
+    auth_method: t.privateKey ? 'privateKey' : (t.password ? 'password' : 'none'),
+    created_at: t.created_at,
+    updated_at: t.updated_at,
+  };
+});
+
+// DELETE /ssh/targets/:name — Delete a target
+app.delete('/ssh/targets/:name', async (req, reply) => {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const targets = getTargets();
+  if (!targets[req.params.name]) {
+    return reply.code(404).send({ error: 'target_not_found' });
+  }
+  delete targets[req.params.name];
+  saveTargets(targets);
+
+  app.log.info({ target: req.params.name }, 'SSH target deleted');
+  return { status: 'deleted', target: req.params.name };
+});
+
+// POST /ssh/connect — Connect to a pre-registered SSH target by name
+// Body: { target: "vps1" }
+// This is the secure alternative to /ssh/new — no privateKey in the request.
+app.post('/ssh/connect', async (req, reply) => {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const body = req.body || {};
+  const { target } = body;
+
+  if (!target) {
+    return reply.code(400).send({ error: 'missing_target', message: 'Provide target name' });
+  }
+
+  const targets = getTargets();
+  const t = targets[target];
+  if (!t) {
+    return reply.code(404).send({ error: 'target_not_found', message: `No target named '${target}'. Register via POST /ssh/targets.` });
+  }
+
+  const sessionId = crypto.randomUUID();
+  const client = new Client();
+
+  const connConfig = {
+    host: t.host,
+    port: t.port,
+    username: t.username,
+    readyTimeout: 30000,
+  };
+  if (t.privateKey) connConfig.privateKey = t.privateKey;
+  if (t.password) connConfig.password = t.password;
+
+  try {
+    await new Promise((resolve, reject) => {
+      client.on('ready', resolve);
+      client.on('error', reject);
+      client.connect(connConfig);
+    });
+
+    sessions.set(sessionId, {
+      client,
+      output: '',
+      lastActivity: Date.now(),
+      created: Date.now(),
+      busy: false,
+      target, // remember which target was used
+    });
+
+    app.log.info({ sessionId, target, host: t.host, username: t.username }, 'SSH session created via target');
+    return reply.send({
+      status: 'connected',
+      session_id: sessionId,
+      target,
+      host: t.host,
+      username: t.username,
+    });
+  } catch (e) {
+    return reply.code(500).send({ error: 'connect_failed', message: e.message, target });
+  }
+});
+
+// GET /ssh/connect — GET alternative for DeepSeek-style LLMs (no POST capability)
+// Query: ?key=MIND_KEY&target=vps1
+app.get('/ssh/connect', async (req, reply) => {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const target = req.query?.target;
+  if (!target) {
+    return reply.code(400).send({ error: 'missing_target', message: 'Use ?target=vps1 (required)' });
+  }
+
+  // Reuse POST /ssh/connect logic
+  const targets = getTargets();
+  const t = targets[target];
+  if (!t) {
+    return reply.code(404).send({ error: 'target_not_found', message: `No target named '${target}'` });
+  }
+
+  const sessionId = crypto.randomUUID();
+  const client = new Client();
+
+  const connConfig = {
+    host: t.host,
+    port: t.port,
+    username: t.username,
+    readyTimeout: 30000,
+  };
+  if (t.privateKey) connConfig.privateKey = t.privateKey;
+  if (t.password) connConfig.password = t.password;
+
+  try {
+    await new Promise((resolve, reject) => {
+      client.on('ready', resolve);
+      client.on('error', reject);
+      client.connect(connConfig);
+    });
+
+    sessions.set(sessionId, {
+      client,
+      output: '',
+      lastActivity: Date.now(),
+      created: Date.now(),
+      busy: false,
+      target,
+    });
+
+    return reply.send({
+      status: 'connected',
+      session_id: sessionId,
+      target,
+      host: t.host,
+      username: t.username,
+    });
+  } catch (e) {
+    return reply.code(500).send({ error: 'connect_failed', message: e.message });
+  }
 });
 
 // Health
