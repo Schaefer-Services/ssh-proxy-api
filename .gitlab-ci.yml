@@ -8,7 +8,9 @@ include:
 
 stages:
   - lint
+  - test
   - build
+  - publish
   - deploy
 
 deploy:swarm:
@@ -34,7 +36,8 @@ deploy:swarm:
         docker image pull $CI_REGISTRY_IMAGE:latest
         docker service update --force --image $CI_REGISTRY_IMAGE:latest schaefer_ssh-proxy
         sleep 10
-        curl -s -o /dev/null -w 'Health: %{http_code}\n' http://localhost:12900/health || echo 'Health check skipped'
+        curl -s -o /dev/null -w 'Health: %{http_code}
+' http://localhost:12900/health || echo 'Health check skipped'
       "
   only:
     - main
