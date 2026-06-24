@@ -42,3 +42,4 @@ deploy:swarm:
     - main
   needs:
     - build:docker
+  allow_failure: true  # Deploy only works with VPS1_SSH_KEY CI variable
