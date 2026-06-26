@@ -1,27 +1,17 @@
-# =============================================================================
-# CI pipeline using universal master.yml template + Docker Swarm deploy
-# =============================================================================
 include:
-  - project: schaeferms/ci-templates
-    ref: main
-    file: /templates/master.yml
-
+- project: schaeferms/ci-templates
+  ref: main
+  file: /templates/master.yml
+- project: schaeferms/ci-templates
+  ref: main
+  file: /templates/deploy-swarm.yml
 stages:
-  - lint
-  - test
-  - build
-  - publish
-  - deploy
-
-# -----------------------------------------------------------------------------
-# Deploy — uses the shared deploy-swarm.yml template
-# The template handles SSH hang prevention, non-blocking service
-# update, task polling, and optional HTTP health check.
-# See: schaeferms/ci-templates/templates/deploy-swarm.yml
-# -----------------------------------------------------------------------------
-
-deploy:swarm:
-  variables:
-    DEPLOY_SERVICE_NAME: "schaefer_ssh-proxy"
-    DEPLOY_HEALTH_URL: "http://localhost:12900/health"
-    DEPLOY_WAIT_SECONDS: "60"
+- lint
+- test
+- build
+- publish
+- deploy
+variables:
+  DEPLOY_SERVICE_NAME: schaefer_ssh-proxy
+  DEPLOY_HEALTH_URL: http://localhost:12900/health
+  DEPLOY_WAIT_SECONDS: '60'
