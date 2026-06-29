@@ -38,5 +38,12 @@ else
     echo "WARNING: git fetch failed, starting with image code"
 fi
 
+# Auth mode banner
+if [ -n "$SSH_PROXY_API_KEY" ]; then
+    echo "=== Auth mode: STANDALONE (local API key enabled, works without Synapse) ==="
+else
+    echo "=== Auth mode: SYNAPSE-DEPENDENT (set SSH_PROXY_API_KEY to enable standalone mode) ==="
+fi
+
 echo "=== Starting SSH Proxy API ==="
 exec node server.js

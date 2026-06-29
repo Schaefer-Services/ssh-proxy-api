@@ -1,11 +1,12 @@
 {
   "name": "ssh-proxy",
-  "version": "1.0.0",
-  "description": "SSH proxy for LLMs - persistent SSH sessions over HTTP",
+  "version": "1.2.0",
+  "description": "SSH proxy for LLMs - persistent SSH sessions over HTTP (standalone or via Synapse)",
   "type": "module",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test.js"
   },
   "dependencies": {
     "fastify": "^5.0.0",

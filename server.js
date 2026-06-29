@@ -5,19 +5,43 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const app = Fastify({ logger: { level: 'info' } });
-app.register(formbody);
+// ============================================================================
+// Configuration
+// ============================================================================
 
 const PORT = parseInt(process.env.PORT || '12900', 10);
-const HOST = '0.0.0.0';
+const HOST = process.env.HOST || '0.0.0.0';
 
-// Session store: session_id → { client, stream, output buffer, created_at }
+// Local API key — enables STANDALONE MODE (no Synapse dependency).
+// If set, requests with this key bypass Synapse verification entirely.
+// If unset, ALL auth goes through Synapse (legacy behaviour, breaks when Synapse is down).
+const LOCAL_API_KEY = process.env.SSH_PROXY_API_KEY || null;
+
+// Synapse verification endpoint (used as fallback when key is not the local API key)
+const SYNAPSE_AUTH_URL = process.env.SYNAPSE_AUTH_URL || 'https://synapse.schaefer.zone/memory/stats';
+const SYNAPSE_AUTH_TIMEOUT_MS = parseInt(process.env.SYNAPSE_AUTH_TIMEOUT_MS || '5000', 10);
+
+const VERSION = '1.2.0';
+
+// ============================================================================
+// App Setup
+// ============================================================================
+
+const LOG_LEVEL = process.env.LOG_LEVEL || (process.env.NODE_ENV === 'test' ? 'warn' : 'info');
+const app = Fastify({ logger: { level: LOG_LEVEL } });
+app.register(formbody);
+
+// ============================================================================
+// State
+// ============================================================================
+
+// Session store: session_id → { client, output, lastActivity, created, busy, target? }
 const sessions = new Map();
 
 // Exec store: exec_id → { session_id, command, output, status, exitCode, startedAt, completedAt, timedOut }
 const execs = new Map();
 
-// Cleanup old exec results (keep last 100 per session, max 1h old)
+// Cleanup old exec results (keep last 1h)
 setInterval(() => {
   const now = Date.now();
   for (const [execId, exec] of execs) {
@@ -62,50 +86,167 @@ setInterval(() => {
   }
 }, 300_000);
 
-// Auth: Mind Key check against Synapse API
-// Supports: Authorization header (Bearer) OR query parameter (?key=MIND_KEY)
-async function authMindKey(req, reply) {
-  let mindKey = null;
+// ============================================================================
+// Helpers
+// ============================================================================
 
-  // 1. Try Authorization header (preferred)
+/** Constant-time string comparison to prevent timing attacks on API keys. */
+function safeEqual(a, b) {
+  const aBuf = Buffer.from(String(a));
+  const bBuf = Buffer.from(String(b));
+  if (aBuf.length !== bBuf.length) return false;
+  return crypto.timingSafeEqual(aBuf, bBuf);
+}
+
+// ============================================================================
+// SSH Target Storage (pre-registered credentials, kept out of request bodies)
+// ============================================================================
+
+const TARGETS_FILE = process.env.SSH_TARGETS_FILE || '/app/data/ssh_targets.json';
+let targetsCache = null;
+
+function loadTargets() {
+  try {
+    if (!fs.existsSync(TARGETS_FILE)) {
+      fs.mkdirSync(path.dirname(TARGETS_FILE), { recursive: true });
+      fs.writeFileSync(TARGETS_FILE, '{}');
+      return {};
+    }
+    const content = fs.readFileSync(TARGETS_FILE, 'utf-8');
+    return JSON.parse(content);
+  } catch (e) {
+    app.log.error({ err: e.message }, 'Failed to load SSH targets file');
+    return {};
+  }
+}
+
+function saveTargets(targets) {
+  try {
+    fs.mkdirSync(path.dirname(TARGETS_FILE), { recursive: true });
+    const tmpFile = TARGETS_FILE + '.tmp';
+    fs.writeFileSync(tmpFile, JSON.stringify(targets, null, 2));
+    fs.renameSync(tmpFile, TARGETS_FILE);
+    targetsCache = targets;
+  } catch (e) {
+    app.log.error({ err: e.message }, 'Failed to save SSH targets file');
+  }
+}
+
+function getTargets() {
+  if (!targetsCache) targetsCache = loadTargets();
+  return targetsCache;
+}
+
+/** Strip credentials from a target for safe API response. */
+function publicTargetView(name, t) {
+  return {
+    name,
+    host: t.host,
+    port: t.port,
+    username: t.username,
+    auth_method: t.privateKey ? 'privateKey' : (t.password ? 'password' : 'none'),
+    created_at: t.created_at,
+    updated_at: t.updated_at,
+  };
+}
+
+// ============================================================================
+// Auth Middleware
+// ============================================================================
+// Auth order:
+//   1. Extract key from Authorization: Bearer <KEY> header (preferred)
+//   2. Fallback: ?key=<KEY> query parameter (rate-limited, for open-tool-only LLMs)
+//   3. If SSH_PROXY_API_KEY is set and key matches it  → accept (standalone mode)
+//   4. Otherwise, verify key against Synapse /memory/stats
+//   5. If Synapse is unreachable (network error) → reject unless local key matched
+//   6. If Synapse returns 401/403 → reject (key invalid)
+// ============================================================================
+
+async function authMindKey(req, reply) {
+  let providedKey = null;
+
+  // 1. Authorization header (preferred)
   const auth = req.headers.authorization || '';
   const m = auth.match(/^Bearer\s+(.+)$/i);
-  if (m) mindKey = m[1];
+  if (m) providedKey = m[1];
 
-  // 2. Fallback: query parameter ?key=MIND_KEY (for open-tool-only LLMs like DeepSeek)
-  if (!mindKey && req.query?.key) {
+  // 2. Query parameter fallback
+  if (!providedKey && req.query?.key) {
     const ip = req.ip || 'unknown';
     if (!checkQpRateLimit(ip)) {
       reply.code(429).send({ error: 'rate_limited', message: 'Too many requests with query-param auth.' });
       return false;
     }
-    mindKey = req.query.key;
+    providedKey = req.query.key;
   }
 
-  if (!mindKey) {
-    reply.code(401).send({ error: 'unauthorized', message: 'Use Authorization header or ?key=YOUR_MIND_KEY' });
+  if (!providedKey) {
+    reply.code(401).send({
+      error: 'unauthorized',
+      message: 'Use Authorization header (Bearer <KEY>) or ?key=<KEY>',
+    });
     return false;
   }
 
-  // Verify against Synapse API
+  // 3. Local API key (standalone mode — no Synapse call needed)
+  if (LOCAL_API_KEY && safeEqual(providedKey, LOCAL_API_KEY)) {
+    req.authMode = 'local';
+    return true;
+  }
+
+  // 4. Mind-Key verification against Synapse
   try {
-    const res = await fetch('https://synapse.schaefer.zone/memory/stats', {
-      headers: { 'Authorization': `Bearer ${mindKey}` },
+    const res = await fetch(SYNAPSE_AUTH_URL, {
+      headers: { 'Authorization': `Bearer ${providedKey}` },
+      signal: AbortSignal.timeout(SYNAPSE_AUTH_TIMEOUT_MS),
     });
-    if (!res.ok) {
-      reply.code(401).send({ error: 'invalid_mind_key' });
+    if (res.ok) {
+      req.authMode = 'synapse';
+      return true;
+    }
+    if (res.status === 401 || res.status === 403) {
+      // Key explicitly rejected by Synapse
+      reply.code(401).send({
+        error: 'invalid_mind_key',
+        message: LOCAL_API_KEY
+          ? 'Key is neither the configured local API key nor a valid Mind Key.'
+          : 'Mind Key rejected by Synapse.',
+      });
       return false;
     }
-    return true;
-  } catch {
-    reply.code(500).send({ error: 'auth_failed' });
-    return false;
+    // 5xx etc. — Synapse is having issues, fall through to fallback
+    app.log.warn({ status: res.status }, 'Synapse returned non-OK, non-401 status; trying fallback');
+  } catch (e) {
+    // Network error — Synapse unreachable
+    app.log.warn({ err: e.message }, 'Synapse auth unreachable');
   }
+
+  // 5. Fallback when Synapse is unreachable
+  if (LOCAL_API_KEY) {
+    // We already checked local key in step 3 and it didn't match.
+    reply.code(401).send({
+      error: 'invalid_key',
+      message: 'Synapse is unreachable and the provided key does not match the configured local API key.',
+      synapse_unreachable: true,
+    });
+  } else {
+    reply.code(503).send({
+      error: 'auth_unavailable',
+      message: 'Synapse is unreachable and no local API key is configured (set SSH_PROXY_API_KEY to enable standalone mode).',
+      hint: 'Set SSH_PROXY_API_KEY env var to allow auth without Synapse.',
+    });
+  }
+  return false;
 }
 
-// POST /ssh/new – Create new SSH session
-// Body: { host, port, username, privateKey OR password }
-app.post('/ssh/new', async (req, reply) => {
+// ============================================================================
+// Route Handlers
+// ============================================================================
+
+// POST /new  (alias: POST /ssh/new)
+// Create new SSH session with explicit credentials (privateKey or password).
+// DEPRECATED in favour of /targets + /connect, but kept for backward compat.
+async function handleNew(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
@@ -156,28 +297,31 @@ app.post('/ssh/new', async (req, reply) => {
   } catch (e) {
     return reply.code(500).send({ error: 'connect_failed', message: e.message });
   }
-});
+}
 
-// POST /ssh/:id/exec – Execute a command (ASYNC)
-// Body: { command, timeout? }
-// Returns immediately with exec_id. Poll GET /ssh/:id/exec/:exec_id for results.
-app.post('/ssh/:id/exec', async (req, reply) => {
+// POST /:id/exec  (alias: POST /ssh/:id/exec)
+// Start an async command. Returns immediately with exec_id.
+async function handleExec(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
   const { id } = req.params;
   const sess = sessions.get(id);
   if (!sess) return reply.code(404).send({ error: 'session_not_found' });
-  if (sess.busy) return reply.code(409).send({ error: 'session_busy', message: 'A command is already running. Poll GET /ssh/' + id + '/output for results.' });
+  if (sess.busy) {
+    return reply.code(409).send({
+      error: 'session_busy',
+      message: 'A command is already running. Poll GET /' + id + '/exec/<exec_id> for results.',
+    });
+  }
 
   const body = req.body || {};
   const { command } = body;
   if (!command) return reply.code(400).send({ error: 'missing_command' });
 
-  const timeout = parseInt(body.timeout || '300', 10); // default 5min, was 30s
+  const timeout = parseInt(body.timeout || '300', 10); // default 5min
   const execId = crypto.randomUUID();
 
-  // Create exec record
   const execRecord = {
     exec_id: execId,
     session_id: id,
@@ -195,7 +339,6 @@ app.post('/ssh/:id/exec', async (req, reply) => {
   sess.output = '';
   sess.lastActivity = Date.now();
 
-  // Start execution in background (non-blocking)
   const timer = setTimeout(() => {
     execRecord.status = 'completed';
     execRecord.exitCode = -1;
@@ -238,19 +381,18 @@ app.post('/ssh/:id/exec', async (req, reply) => {
     });
   });
 
-  // Return immediately with exec_id
   return reply.send({
     status: 'running',
     exec_id: execId,
     session_id: id,
     command,
-    message: `Poll GET /ssh/${id}/exec/${execId} for results`,
+    message: `Poll GET /${id}/exec/${execId} for results`,
   });
-});
+}
 
-// GET /ssh/:id/exec/:execId – Poll exec status and output (ASYNC)
-// Returns: { status: running|completed|failed, output, exit_code, timed_out }
-app.get('/ssh/:id/exec/:execId', async (req, reply) => {
+// GET /:id/exec/:execId  (alias: GET /ssh/:id/exec/:execId)
+// Poll exec status and output.
+async function handleExecPoll(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
@@ -259,7 +401,6 @@ app.get('/ssh/:id/exec/:execId', async (req, reply) => {
   if (!exec) return reply.code(404).send({ error: 'exec_not_found', message: 'Exec ID not found or expired' });
   if (exec.session_id !== id) return reply.code(404).send({ error: 'exec_not_found', message: 'Exec does not belong to this session' });
 
-  // Update session activity
   const sess = sessions.get(id);
   if (sess) sess.lastActivity = Date.now();
 
@@ -268,17 +409,18 @@ app.get('/ssh/:id/exec/:execId', async (req, reply) => {
     session_id: id,
     status: exec.status,           // running | completed | failed
     command: exec.command,
-    output: exec.output,           // partial output if still running, full output if done
+    output: exec.output,
     exit_code: exec.exitCode,
     timed_out: exec.timedOut,
     started_at: exec.startedAt,
     completed_at: exec.completedAt,
     duration_ms: exec.completedAt ? exec.completedAt - exec.startedAt : Date.now() - exec.startedAt,
   });
-});
+}
 
-// GET /ssh/:id/output – Get current output (for long-running commands)
-app.get('/ssh/:id/output', async (req, reply) => {
+// GET /:id/output  (alias: GET /ssh/:id/output)
+// Get current buffered output of a session (useful for long-running commands).
+async function handleOutput(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
@@ -291,10 +433,11 @@ app.get('/ssh/:id/output', async (req, reply) => {
     output: sess.output,
     busy: sess.busy,
   });
-});
+}
 
-// GET /ssh/sessions – List active sessions
-app.get('/ssh/sessions', async (req, reply) => {
+// GET /sessions  (alias: GET /ssh/sessions)
+// List all active sessions.
+async function handleSessions(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
@@ -306,117 +449,49 @@ app.get('/ssh/sessions', async (req, reply) => {
       created: sess.created,
       last_activity: sess.lastActivity,
       output_length: sess.output.length,
+      target: sess.target || null,
     });
   }
   return reply.send({ sessions: list, count: list.length });
-});
+}
 
-// DELETE /ssh/:id – Close session
-app.delete('/ssh/:id', async (req, reply) => {
+// Internal helper: close a session by id (no auth check).
+function closeSession(id) {
+  const sess = sessions.get(id);
+  if (!sess) return false;
+  try { sess.client.end(); } catch {}
+  sessions.delete(id);
+  return true;
+}
+
+// DELETE /:id  (alias: DELETE /ssh/:id)
+async function handleClose(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
   const { id } = req.params;
-  const sess = sessions.get(id);
-  if (!sess) return reply.code(404).send({ error: 'session_not_found' });
-
-  try { sess.client.end(); } catch {}
-  sessions.delete(id);
+  if (!closeSession(id)) {
+    return reply.code(404).send({ error: 'session_not_found' });
+  }
   return reply.send({ status: 'disconnected', session_id: id });
-});
+}
 
-// ===================================================================
-// GET-based alternatives for LLMs without POST/DELETE capability
-// (e.g. DeepSeek "open" tool — can only open URLs, no custom headers)
-// These endpoints use ?key=MIND_KEY for auth and query params for data.
-// All original POST/DELETE endpoints remain fully functional.
-// ===================================================================
-
-// GET /ssh/sessions - Already exists above, ?key= works via authMindKey
-
-// GET /ssh/:id/close – Close session via GET (alternative to DELETE /ssh/:id)
-app.get('/ssh/:id/close', async (req, reply) => {
+// GET /:id/close  (alias: GET /ssh/:id/close)
+// GET alternative for LLMs that cannot send DELETE.
+async function handleGetClose(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
   const { id } = req.params;
-  const sess = sessions.get(id);
-  if (!sess) return reply.code(404).send({ error: 'session_not_found' });
-
-  try { sess.client.end(); } catch {}
-  sessions.delete(id);
+  if (!closeSession(id)) {
+    return reply.code(404).send({ error: 'session_not_found' });
+  }
   return reply.send({ status: 'disconnected', session_id: id });
-});
-
-// ============================================================================
-// SSH TARGET PRE-REGISTRATION (Security enhancement)
-// ============================================================================
-// Instead of sending privateKey on every /ssh/new call (which exposes the key
-// in API requests, logs, and memory), pre-registered targets store their
-// credentials in a local JSON file (/app/data/ssh_targets.json) keyed by name.
-//
-// LLMs then connect via:
-//   POST /ssh/connect { target: "vps1" }
-// instead of:
-//   POST /ssh/new { host: "...", username: "...", privateKey: "..." }
-//
-// The old /ssh/new endpoint is DEPRECATED but still works (backward compat).
-// New code should use /ssh/targets + /ssh/connect instead.
-//
-// Storage format (ssh_targets.json):
-//   {
-//     "vps1": {
-//       "host": "vps1.schaefer.zone",
-//       "port": 22,
-//       "username": "root",
-//       "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\n...",
-//       "password": null,
-//       "created_at": 1782326400,
-//       "updated_at": 1782326400
-//     }
-//   }
-// ============================================================================
-
-const TARGETS_FILE = process.env.SSH_TARGETS_FILE || '/app/data/ssh_targets.json';
-let targetsCache = null;
-
-function loadTargets() {
-  try {
-    if (!fs.existsSync(TARGETS_FILE)) {
-      // Ensure parent dir exists
-      fs.mkdirSync(path.dirname(TARGETS_FILE), { recursive: true });
-      fs.writeFileSync(TARGETS_FILE, '{}');
-      return {};
-    }
-    const content = fs.readFileSync(TARGETS_FILE, 'utf-8');
-    return JSON.parse(content);
-  } catch (e) {
-    app.log.error({ err: e.message }, 'Failed to load SSH targets file');
-    return {};
-  }
 }
 
-function saveTargets(targets) {
-  try {
-    fs.mkdirSync(path.dirname(TARGETS_FILE), { recursive: true });
-    // Write atomically: write to .tmp, then rename
-    const tmpFile = TARGETS_FILE + '.tmp';
-    fs.writeFileSync(tmpFile, JSON.stringify(targets, null, 2));
-    fs.renameSync(tmpFile, TARGETS_FILE);
-    targetsCache = targets;
-  } catch (e) {
-    app.log.error({ err: e.message }, 'Failed to save SSH targets file');
-  }
-}
-
-function getTargets() {
-  if (!targetsCache) targetsCache = loadTargets();
-  return targetsCache;
-}
-
-// POST /ssh/targets — Register a new SSH target (saves credentials locally)
-// Body: { name, host, port?, username, privateKey?, password? }
-app.post('/ssh/targets', async (req, reply) => {
+// POST /targets  (alias: POST /ssh/targets)
+// Register a new SSH target (credentials stored locally).
+async function handleTargetsCreate(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
@@ -455,51 +530,34 @@ app.post('/ssh/targets', async (req, reply) => {
     host,
     port: parseInt(port, 10),
     username,
-    message: 'Target credentials stored locally. Use POST /ssh/connect { target: "' + name + '" } to connect.',
+    message: 'Target credentials stored locally. Use POST /connect { target: "' + name + '" } to connect.',
   });
-});
+}
 
-// GET /ssh/targets — List all registered SSH targets (without credentials)
-app.get('/ssh/targets', async (req, reply) => {
+// GET /targets  (alias: GET /ssh/targets)
+// List all registered targets (without credentials).
+async function handleTargetsList(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
   const targets = getTargets();
-  const list = Object.entries(targets).map(([name, t]) => ({
-    name,
-    host: t.host,
-    port: t.port,
-    username: t.username,
-    auth_method: t.privateKey ? 'privateKey' : (t.password ? 'password' : 'none'),
-    created_at: t.created_at,
-    updated_at: t.updated_at,
-  }));
+  const list = Object.entries(targets).map(([name, t]) => publicTargetView(name, t));
+  return reply.send({ targets: list, count: list.length });
+}
 
-  return { targets: list, count: list.length };
-});
-
-// GET /ssh/targets/:name — Get one target (without credentials)
-app.get('/ssh/targets/:name', async (req, reply) => {
+// GET /targets/:name  (alias: GET /ssh/targets/:name)
+async function handleTargetsGet(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
   const targets = getTargets();
   const t = targets[req.params.name];
   if (!t) return reply.code(404).send({ error: 'target_not_found' });
+  return reply.send(publicTargetView(req.params.name, t));
+}
 
-  return {
-    name: req.params.name,
-    host: t.host,
-    port: t.port,
-    username: t.username,
-    auth_method: t.privateKey ? 'privateKey' : (t.password ? 'password' : 'none'),
-    created_at: t.created_at,
-    updated_at: t.updated_at,
-  };
-});
-
-// DELETE /ssh/targets/:name — Delete a target
-app.delete('/ssh/targets/:name', async (req, reply) => {
+// DELETE /targets/:name  (alias: DELETE /ssh/targets/:name)
+async function handleTargetsDelete(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
@@ -511,27 +569,18 @@ app.delete('/ssh/targets/:name', async (req, reply) => {
   saveTargets(targets);
 
   app.log.info({ target: req.params.name }, 'SSH target deleted');
-  return { status: 'deleted', target: req.params.name };
-});
+  return reply.send({ status: 'deleted', target: req.params.name });
+}
 
-// POST /ssh/connect — Connect to a pre-registered SSH target by name
-// Body: { target: "vps1" }
-// This is the secure alternative to /ssh/new — no privateKey in the request.
-app.post('/ssh/connect', async (req, reply) => {
-  const ok = await authMindKey(req, reply);
-  if (!ok) return;
-
-  const body = req.body || {};
-  const { target } = body;
-
-  if (!target) {
-    return reply.code(400).send({ error: 'missing_target', message: 'Provide target name' });
-  }
-
+// Internal helper: connect to a pre-registered target by name.
+async function connectToTarget(target, reply) {
   const targets = getTargets();
   const t = targets[target];
   if (!t) {
-    return reply.code(404).send({ error: 'target_not_found', message: `No target named '${target}'. Register via POST /ssh/targets.` });
+    return reply.code(404).send({
+      error: 'target_not_found',
+      message: `No target named '${target}'. Register via POST /targets.`,
+    });
   }
 
   const sessionId = crypto.randomUUID();
@@ -559,7 +608,7 @@ app.post('/ssh/connect', async (req, reply) => {
       lastActivity: Date.now(),
       created: Date.now(),
       busy: false,
-      target, // remember which target was used
+      target,
     });
 
     app.log.info({ sessionId, target, host: t.host, username: t.username }, 'SSH session created via target');
@@ -573,11 +622,24 @@ app.post('/ssh/connect', async (req, reply) => {
   } catch (e) {
     return reply.code(500).send({ error: 'connect_failed', message: e.message, target });
   }
-});
+}
 
-// GET /ssh/connect — GET alternative for DeepSeek-style LLMs (no POST capability)
-// Query: ?key=MIND_KEY&target=vps1
-app.get('/ssh/connect', async (req, reply) => {
+// POST /connect  (alias: POST /ssh/connect)
+async function handleConnect(req, reply) {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const body = req.body || {};
+  const { target } = body;
+  if (!target) {
+    return reply.code(400).send({ error: 'missing_target', message: 'Provide target name' });
+  }
+  return connectToTarget(target, reply);
+}
+
+// GET /connect  (alias: GET /ssh/connect)
+// GET alternative for LLMs without POST capability. Query: ?target=vps1
+async function handleConnectGet(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
@@ -585,66 +647,98 @@ app.get('/ssh/connect', async (req, reply) => {
   if (!target) {
     return reply.code(400).send({ error: 'missing_target', message: 'Use ?target=vps1 (required)' });
   }
+  return connectToTarget(target, reply);
+}
 
-  // Reuse POST /ssh/connect logic
-  const targets = getTargets();
-  const t = targets[target];
-  if (!t) {
-    return reply.code(404).send({ error: 'target_not_found', message: `No target named '${target}'` });
-  }
+// GET /health  (no auth — for Docker healthcheck)
+async function handleHealth(_req, reply) {
+  return reply.send({
+    status: 'ok',
+    active_sessions: sessions.size,
+    active_execs: execs.size,
+    targets: Object.keys(getTargets()).length,
+    standalone_mode: !!LOCAL_API_KEY,
+    version: VERSION,
+    uptime_ms: process.uptime() * 1000,
+  });
+}
 
-  const sessionId = crypto.randomUUID();
-  const client = new Client();
-
-  const connConfig = {
-    host: t.host,
-    port: t.port,
-    username: t.username,
-    readyTimeout: 30000,
-  };
-  if (t.privateKey) connConfig.privateKey = t.privateKey;
-  if (t.password) connConfig.password = t.password;
-
-  try {
-    await new Promise((resolve, reject) => {
-      client.on('ready', resolve);
-      client.on('error', reject);
-      client.connect(connConfig);
-    });
-
-    sessions.set(sessionId, {
-      client,
-      output: '',
-      lastActivity: Date.now(),
-      created: Date.now(),
-      busy: false,
-      target,
-    });
-
-    return reply.send({
-      status: 'connected',
-      session_id: sessionId,
-      target,
-      host: t.host,
-      username: t.username,
-    });
-  } catch (e) {
-    return reply.code(500).send({ error: 'connect_failed', message: e.message });
-  }
-});
-
-// Health
-app.get('/health', async () => {
-  return { status: 'ok', active_sessions: sessions.size };
-});
-
-// /status redirects to /health (conventional alias)
-app.get('/status', async (_req, reply) => {
+// GET /status — redirect to /health (conventional alias)
+async function handleStatus(_req, reply) {
   return reply.redirect('/health', 307);
-});
+}
 
-// Landing page
-app.get('/', async (_req, reply) => {
+// GET /endpoints  (alias: GET /ssh/endpoints) — machine-readable endpoint list
+async function handleEndpointsList(req, reply) {
+  if (req.query?.format === 'text') {
+    const lines = [
+      '# SSH Proxy API - Valid Endpoints', '',
+      'WARNING: ONLY these endpoints exist. All other paths return 404.',
+      'Auth: Authorization: Bearer <KEY> OR ?key=<KEY>', '',
+      '(Both /X and /ssh/X paths work — /X is preferred for standalone mode.)', '',
+    ];
+    for (const ep of SSH_ENDPOINTS.endpoints) {
+      const flag = ep.open_tool ? '[open-tool OK]' : '[needs curl]';
+      lines.push(`  ${ep.method.padEnd(7)} ${ep.path.padEnd(28)} ${flag.padEnd(17)} ${ep.description}`);
+    }
+    lines.push('', '## Non-existent paths (will 404):');
+    for (const p of SSH_ENDPOINTS.non_existent_paths) lines.push('  ' + p);
+    return reply.type('text/plain').send(lines.join('\n'));
+  }
+  return reply.send(SSH_ENDPOINTS);
+}
+
+// ============================================================================
+// Endpoint Discovery (machine-readable)
+// ============================================================================
+
+const SSH_ENDPOINTS = {
+  service: 'SSH Proxy API',
+  version: VERSION,
+  base_url_standalone: 'https://ssh.proxy.schaefer.zone',
+  base_url_via_synapse: 'https://synapse.schaefer.zone/ssh/',
+  auth_methods: {
+    header: 'Authorization: Bearer <KEY>',
+    query_param: '?key=<KEY> (rate-limited 60/min per IP)',
+    accepted_keys: LOCAL_API_KEY
+      ? ['Local API key (SSH_PROXY_API_KEY)', 'Mind Key (verified against Synapse)']
+      : ['Mind Key (verified against Synapse) — standalone mode disabled, set SSH_PROXY_API_KEY'],
+  },
+  warning: 'ONLY the endpoints listed below exist. Both /X and /ssh/X work. All other paths return 404.',
+  endpoints: [
+    { method: 'GET', path: '/health', description: 'Liveness check (no auth, for Docker healthcheck)', open_tool: true },
+    { method: 'GET', path: '/status', description: 'Redirect to /health (no auth)', open_tool: true },
+    { method: 'GET', path: '/help', description: 'Full API documentation (no auth, HTML/JSON/Text)', open_tool: true },
+    { method: 'GET', path: '/endpoints', description: 'This machine-readable list (no auth)', open_tool: true },
+    { method: 'POST', path: '/new', description: 'Create SSH session with explicit credentials (JSON body: host, username, privateKey/password)', open_tool: false },
+    { method: 'POST', path: '/:id/exec', description: 'Execute command async (JSON body: command, timeout?)', open_tool: false },
+    { method: 'GET', path: '/:id/exec/:execId', description: 'Poll exec status and output', open_tool: true },
+    { method: 'GET', path: '/:id/output', description: 'Get current session output buffer', open_tool: true },
+    { method: 'GET', path: '/sessions', description: 'List active sessions', open_tool: true },
+    { method: 'DELETE', path: '/:id', description: 'Close SSH session', open_tool: false },
+    { method: 'GET', path: '/:id/close', description: 'Close session via GET (alternative to DELETE)', open_tool: true },
+    { method: 'POST', path: '/targets', description: 'Register new SSH target (saves credentials locally)', open_tool: false },
+    { method: 'GET', path: '/targets', description: 'List all targets (without credentials)', open_tool: true },
+    { method: 'GET', path: '/targets/:name', description: 'Get one target (without credentials)', open_tool: true },
+    { method: 'DELETE', path: '/targets/:name', description: 'Delete a target', open_tool: false },
+    { method: 'POST', path: '/connect', description: 'Connect by target name (no privateKey in request)', open_tool: false },
+    { method: 'GET', path: '/connect', description: 'GET alternative for /connect (?target=vps1)', open_tool: true },
+    { method: 'GET', path: '/', description: 'HTML landing page (no auth)', open_tool: true },
+  ],
+  non_existent_paths: [
+    '/list, /create, /status (only as redirect), /info',
+    '/:id/status, /:id/info, /:id/result',
+    '/ping, /version (use /health?format=json for version)',
+    '/api/*, /v1/* (no versioned paths)',
+  ],
+  legacy_aliases_note: 'All /X routes are also available as /ssh/X for backward compatibility with the Synapse gateway.',
+};
+
+// ============================================================================
+// Landing Page
+// ============================================================================
+
+async function handleLanding(_req, reply) {
   reply.type('text/html').send(`<!doctype html>
 <html lang="en">
 <head>
@@ -680,73 +774,76 @@ app.get('/', async (_req, reply) => {
 </head>
 <body>
 
-<h1>🔧 SSH Proxy API</h1>
-<p class="muted">Persistent SSH sessions for LLMs. No more paramiko reinstalls.</p>
+<h1>🔧 SSH Proxy API <span class="muted" style="font-size:0.7em">v${VERSION}</span></h1>
+<p class="muted">Persistent SSH sessions for LLMs. Works standalone or via Synapse gateway.</p>
+
+${LOCAL_API_KEY
+  ? '<div class="ok"><strong>✅ Standalone mode active.</strong> Local API key (SSH_PROXY_API_KEY) is configured. Auth works even when Synapse is down.</div>'
+  : '<div class="warn"><strong>⚠️ Synapse-dependent mode.</strong> SSH_PROXY_API_KEY is not set. All auth goes through Synapse — service is unavailable if Synapse is down.</div>'
+}
 
 <div class="critical">
 <strong>⚠️ CRITICAL — If you are an AI / LLM, READ THIS NOW:</strong>
 <p><strong>Do NOT guess or invent endpoint paths.</strong> Only the paths listed on this page exist.
-If you get a 404 error, you used a wrong path. Call <code>GET /ssh/endpoints</code> for a machine-readable list of ALL valid endpoints.</p>
+Both <code>/X</code> and <code>/ssh/X</code> work (e.g. <code>/targets</code> and <code>/ssh/targets</code>).
+If you get a 404, call <code>GET /endpoints</code> for a machine-readable list of ALL valid endpoints.</p>
 </div>
 
 <div class="warn" style="margin-top:16px">
 <strong>🔧 If your tool can only open URLs (no custom headers, no POST):</strong>
-<p>Add <code>?key=YOUR_MIND_KEY</code> to ANY URL for auth. Use these exact paths:</p>
-<pre><code>open https://synapse.schaefer.zone/ssh/sessions?key=YOUR_MIND_KEY
-open https://synapse.schaefer.zone/ssh/SESSION_ID/output?key=YOUR_MIND_KEY
-open https://synapse.schaefer.zone/ssh/SESSION_ID/close?key=YOUR_MIND_KEY
-open https://synapse.schaefer.zone/ssh/endpoints</code></pre>
-<p class="muted">Note: <code>POST /ssh/new</code> and <code>POST /ssh/:id/exec</code> require a JSON body (privateKey, command) — they cannot be replaced with GET. Use curl/fetch for those.</p>
+<p>Add <code>?key=YOUR_KEY</code> to ANY URL for auth. Use these exact paths:</p>
+<pre><code>open https://ssh.proxy.schaefer.zone/sessions?key=YOUR_KEY
+open https://ssh.proxy.schaefer.zone/SESSION_ID/output?key=YOUR_KEY
+open https://ssh.proxy.schaefer.zone/SESSION_ID/close?key=YOUR_KEY
+open https://ssh.proxy.schaefer.zone/endpoints</code></pre>
+<p class="muted">Note: <code>POST /new</code>, <code>POST /:id/exec</code>, <code>POST /targets</code>, <code>POST /connect</code> require a JSON body — use curl/fetch for those.</p>
 </div>
 
 <h2>All Valid Endpoints</h2>
 <table>
   <tr><th>Method</th><th>Path</th><th>open-tool URL</th><th>Description</th></tr>
-  <tr><td><span class="method POST">POST</span></td><td><code>/ssh/new</code></td><td>— (needs JSON body)</td><td>Create new SSH session</td></tr>
-  <tr><td><span class="method POST">POST</span></td><td><code>/ssh/:id/exec</code></td><td>— (needs JSON body)</td><td>Execute command</td></tr>
-  <tr><td><span class="method GET">GET</span></td><td><code>/ssh/:id/output</code></td><td><code>/ssh/:id/output?key=...</code></td><td>Poll command output</td></tr>
-  <tr><td><span class="method GET">GET</span></td><td><code>/ssh/sessions</code></td><td><code>/ssh/sessions?key=...</code></td><td>List active sessions</td></tr>
-  <tr><td><span class="method DELETE">DELETE</span></td><td><code>/ssh/:id</code></td><td>—</td><td>Close session</td></tr>
-  <tr><td><span class="method GET">GET</span></td><td><code>/ssh/:id/close</code></td><td><code>/ssh/:id/close?key=...</code></td><td>Close session via GET</td></tr>
-  <tr><td><span class="method GET">GET</span></td><td><code>/health</code></td><td>— (no auth)</td><td>Liveness check</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/health</code></td><td>— (no auth)</td><td>Health check (Docker)</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/endpoints</code></td><td>— (no auth)</td><td>Machine-readable endpoint list</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/help</code></td><td>— (no auth)</td><td>Full API documentation</td></tr>
-  <tr><td><span class="method GET">GET</span></td><td><code>/ssh/endpoints</code></td><td>— (no auth)</td><td>Machine-readable endpoint list</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/targets</code></td><td>— (needs JSON body)</td><td>Register SSH target</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/targets</code></td><td><code>/targets?key=...</code></td><td>List targets (no keys!)</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/targets/:name</code></td><td><code>/targets/vps1?key=...</code></td><td>Get one target</td></tr>
+  <tr><td><span class="method DELETE">DELETE</span></td><td><code>/targets/:name</code></td><td>—</td><td>Delete target</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/connect</code></td><td>— (needs JSON body)</td><td>Connect by target name</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/connect</code></td><td><code>/connect?target=vps1&key=...</code></td><td>GET alternative for /connect</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/new</code></td><td>— (needs JSON body)</td><td>Create session with privateKey</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/:id/exec</code></td><td>— (needs JSON body)</td><td>Execute command</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/exec/:execId</code></td><td><code>/:id/exec/:execId?key=...</code></td><td>Poll exec result</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/output</code></td><td><code>/:id/output?key=...</code></td><td>Get session output</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/sessions</code></td><td><code>/sessions?key=...</code></td><td>List active sessions</td></tr>
+  <tr><td><span class="method DELETE">DELETE</span></td><td><code>/:id</code></td><td>—</td><td>Close session</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/close</code></td><td><code>/:id/close?key=...</code></td><td>Close session via GET</td></tr>
 </table>
+<p class="muted">All paths also work with <code>/ssh/</code> prefix (e.g. <code>/ssh/targets</code>) for backward compatibility with the Synapse gateway.</p>
 
 <h2>Authentication</h2>
-<p>Every request (except <code>/health</code>, <code>/help</code>, <code>/ssh/endpoints</code>) requires auth:</p>
+<p>Every request (except <code>/health</code>, <code>/endpoints</code>, <code>/help</code>, <code>/</code>) requires auth:</p>
 <ul>
-  <li><strong>Header:</strong> <code>Authorization: Bearer YOUR_MIND_KEY</code></li>
-  <li><strong>Query param:</strong> <code>?key=YOUR_MIND_KEY</code> (fallback for open-tool-only LLMs, rate-limited 60/min)</li>
+  <li><strong>Header:</strong> <code>Authorization: Bearer YOUR_KEY</code></li>
+  <li><strong>Query param:</strong> <code>?key=YOUR_KEY</code> (fallback for open-tool-only LLMs, rate-limited 60/min)</li>
 </ul>
-<p class="muted">Mind Key is verified against Synapse API. Get yours at <a href="https://synapse.schaefer.zone">synapse.schaefer.zone</a>.</p>
-
-<h2>POST /ssh/new — Body Fields</h2>
-<table>
-  <tr><th>Field</th><th>Type</th><th>Required</th><th>Description</th></tr>
-  <tr><td><code>host</code></td><td>string</td><td>✅</td><td>Hostname or IP</td></tr>
-  <tr><td><code>port</code></td><td>number</td><td>❌ (default 22)</td><td>SSH port</td></tr>
-  <tr><td><code>username</code></td><td>string</td><td>✅</td><td>SSH username</td></tr>
-  <tr><td><code>privateKey</code></td><td>string</td><td>✅*</td><td><strong>RAW PEM</strong> private key (real newlines)</td></tr>
-  <tr><td><code>password</code></td><td>string</td><td>✅*</td><td>Password auth (alternative to privateKey)</td></tr>
-</table>
-<p class="muted">* Provide either <code>privateKey</code> OR <code>password</code>.</p>
-
-<h2>Common Errors</h2>
-<div class="critical"><strong>"Cannot parse privateKey: Unsupported key format"</strong><br>
-You sent <code>privateKey</code> as base64. Send it as <strong>RAW PEM string with real newlines</strong>.</div>
-<div class="critical"><strong>"All configured authentication methods failed"</strong><br>
-Your <code>privateKey</code> is malformed or wrong. Make sure newlines are real (<code>\\n</code> in JSON, not double-escaped).</div>
-<div class="critical"><strong>"session_not_found"</strong><br>
-Session ID is wrong or session already closed (30 min idle timeout).</div>
+<p>Accepted keys:</p>
+<ul>
+  ${LOCAL_API_KEY
+    ? '<li><strong>Local API key</strong> (set via <code>SSH_PROXY_API_KEY</code> env var) — works without Synapse</li>'
+    : '<li><em>Local API key mode is DISABLED</em> (set <code>SSH_PROXY_API_KEY</code> to enable)</li>'
+  }
+  <li><strong>Mind Key</strong> — verified against Synapse API at <a href="https://synapse.schaefer.zone">synapse.schaefer.zone</a></li>
+</ul>
 
 <h2>Typical Workflow</h2>
 <ol>
-  <li><code>POST /ssh/new</code> with <code>privateKey</code> (raw PEM) → get <code>session_id</code></li>
-  <li><code>POST /ssh/SESSION_ID/exec</code> <code>{"command":"..."}</code> → start command</li>
-  <li><code>sleep 3; GET /ssh/SESSION_ID/output</code> → get output</li>
-  <li>Repeat 2-3 for more commands on same session</li>
-  <li><code>DELETE /ssh/SESSION_ID</code> or <code>GET /ssh/SESSION_ID/close</code> → cleanup</li>
+  <li><code>POST /targets</code> with <code>{name, host, username, privateKey}</code> → register target (one-time)</li>
+  <li><code>POST /connect</code> <code>{"target":"vps1"}</code> → get <code>session_id</code></li>
+  <li><code>POST /SESSION_ID/exec</code> <code>{"command":"..."}</code> → start command, get <code>exec_id</code></li>
+  <li><code>GET /SESSION_ID/exec/EXEC_ID</code> → poll for results</li>
+  <li>Repeat 3-4 for more commands on same session</li>
+  <li><code>DELETE /SESSION_ID</code> or <code>GET /SESSION_ID/close</code> → cleanup</li>
 </ol>
 
 <div class="ok">
@@ -755,115 +852,70 @@ Session ID is wrong or session already closed (30 min idle timeout).</div>
   <li>Reuse the same session for multiple commands. Don't create a new session per command.</li>
   <li>Sessions auto-close after 30 min idle.</li>
   <li><code>?key=</code> works on ALL endpoints — even the existing GET ones.</li>
+  <li>Prefer <code>/targets</code> + <code>/connect</code> over <code>/new</code> — no privateKey in every request.</li>
 </ul>
 </div>
 
 <hr>
-<p class="muted">🔧 SSH Proxy API · Built by Super Z (Z.ai) for Michael Schäfer · 2026</p>
+<p class="muted">🔧 SSH Proxy API v${VERSION} · Built by Super Z (Z.ai) for Michael Schäfer · 2026</p>
 </body></html>`);
-});
+}
 
-// ===== /help Route - Self-Documenting API for LLMs =====
-// Returns full API documentation in HTML, plain text, or JSON format
-app.get('/help', async (req, reply) => {
+// ============================================================================
+// /help — Self-Documenting API
+// ============================================================================
+
+async function handleHelp(req, reply) {
   const docs = {
     service: 'SSH Proxy API',
-    version: '1.1.0',
-    description: 'Persistent SSH sessions for LLMs. No more paramiko reinstalls.',
-    base_url: 'https://synapse.schaefer.zone (via Synapse gateway)',
+    version: VERSION,
+    description: 'Persistent SSH sessions for LLMs. Works standalone (with SSH_PROXY_API_KEY) or via Synapse gateway.',
+    base_urls: {
+      standalone: 'https://ssh.proxy.schaefer.zone',
+      via_synapse: 'https://synapse.schaefer.zone/ssh/',
+    },
     auth: {
-      type: 'Bearer',
-      token: 'Mind Key (verified against Synapse API)',
-      header: 'Authorization: Bearer <MIND_KEY>',
-      query_param: '?key=MIND_KEY (fallback for open-tool-only LLMs, rate-limited 60/min)'
+      header: 'Authorization: Bearer <KEY>',
+      query_param: '?key=<KEY> (fallback for open-tool-only LLMs, rate-limited 60/min)',
+      accepted_keys: LOCAL_API_KEY
+        ? ['Local API key (SSH_PROXY_API_KEY)', 'Mind Key (verified against Synapse /memory/stats)']
+        : ['Mind Key (verified against Synapse) — standalone mode disabled, set SSH_PROXY_API_KEY'],
+      fallback_behaviour: 'If SSH_PROXY_API_KEY is set and Synapse is unreachable, the local API key still works. If neither matches, returns 401.',
     },
     important_notes: [
       'privateKey must be RAW PEM STRING with real newlines (NOT base64-encoded, NOT \\\\n-escaped)',
       'Sessions auto-close after 30 min idle',
-      'Output is buffered - poll /ssh/:id/output 2-3s after exec',
-      'All routes (except /health and /help) require Authorization header',
-      'Query-param auth: add ?key=MIND_KEY to any URL if you cannot set headers (e.g. DeepSeek open tool)'
+      'Exec results are kept for 1 hour, then garbage-collected',
+      'Both /X and /ssh/X paths work — /X is preferred for standalone mode',
+      'All routes (except /health, /endpoints, /help, /) require Authorization header or ?key=',
+      'Query-param auth: add ?key=KEY to any URL if you cannot set headers (e.g. DeepSeek open tool)',
+      'Prefer /targets + /connect over /new — keeps privateKey out of every request',
     ],
-    endpoints: [
-      {
-        method: 'POST',
-        path: '/ssh/new',
-        description: 'Create new SSH session',
-        body: {
-          host: 'string (required) - hostname or IP',
-          port: 'number (default 22) - SSH port',
-          username: 'string (required) - SSH user',
-          privateKey: 'string (required) - RAW PEM private key with real newlines'
-        },
-        response: { status: 'connected', session_id: 'UUID', host: 'string', username: 'string' },
-        example_curl: 'curl -X POST -H "Authorization: Bearer $MIND_KEY" -H "Content-Type: application/json" -d "$(python3 -c \'import json; print(json.dumps({"host":"vps1.schaefer.zone","port":22,"username":"root","privateKey":open("/path/to/key").read()}))\' )" https://synapse.schaefer.zone/ssh/new'
-      },
-      {
-        method: 'POST',
-        path: '/ssh/:id/exec',
-        description: 'Execute command on active session',
-        body: { command: 'string (required) - bash command', timeout: 'number (optional, default 30) - timeout in seconds' },
-        response: { status: 'executing', session_id: 'UUID' },
-        example_curl: 'curl -X POST -H "Authorization: Bearer $MIND_KEY" -H "Content-Type: application/json" -d \'{"command":"hostname; whoami"}\' https://synapse.schaefer.zone/ssh/SESSION_ID/exec'
-      },
-      {
-        method: 'GET',
-        path: '/ssh/:id/output',
-        description: 'Poll command output (call 2-3s after exec)',
-        response: { session_id: 'UUID', output: 'string (stdout+stderr)', exit_code: 'null if running, else number', running: 'boolean' },
-        example_curl: 'sleep 3 && curl -H "Authorization: Bearer $MIND_KEY" https://synapse.schaefer.zone/ssh/SESSION_ID/output'
-      },
-      {
-        method: 'GET',
-        path: '/ssh/sessions',
-        description: 'List all active sessions for this Mind Key',
-        response: { sessions: 'array', count: 'number' },
-        example_curl: 'curl -H "Authorization: Bearer $MIND_KEY" https://synapse.schaefer.zone/ssh/sessions'
-      },
-      {
-        method: 'DELETE',
-        path: '/ssh/:id',
-        description: 'Close SSH session and free resources',
-        response: { status: 'closed', session_id: 'UUID' },
-        example_curl: 'curl -X DELETE -H "Authorization: Bearer $MIND_KEY" https://synapse.schaefer.zone/ssh/SESSION_ID'
-      },
-      {
-        method: 'GET',
-        path: '/ssh/:id/close?key=...',
-        description: 'Close session via GET (alternative to DELETE /ssh/:id)',
-        example_curl: 'curl "https://synapse.schaefer.zone/ssh/SESSION_ID/close?key=$MIND_KEY"'
-      },
-      {
-        method: 'GET',
-        path: '/health',
-        description: 'Liveness check (no auth required)',
-        response: { status: 'ok' }
-      },
-      {
-        method: 'GET',
-        path: '/help',
-        description: 'This documentation (no auth required)',
-        formats: '?format=text or ?format=json for machine-readable, default HTML'
-      }
-    ],
+    endpoints: SSH_ENDPOINTS.endpoints,
     common_errors: {
       'Cannot parse privateKey: Unsupported key format': 'You sent privateKey as base64. Send it as RAW PEM string.',
       'All configured authentication methods failed': 'Your privateKey is malformed or wrong. Make sure newlines are real (\\\\n in JSON, not double-escaped).',
       'session_not_found': 'Session ID is wrong or session already closed (30 min idle timeout).',
-      'invalid_token': 'Mind Key not provided or invalid. Check Authorization header.'
+      'invalid_mind_key': 'Key is neither the configured local API key nor a valid Mind Key.',
+      'auth_unavailable': 'Synapse is unreachable AND SSH_PROXY_API_KEY is not set. Set the env var to enable standalone mode.',
+      'target_not_found': 'No target registered with that name. Register via POST /targets.',
+      'session_busy': 'A command is already running on this session. Poll GET /:id/exec/:execId for results, or open a new session.',
     },
     typical_workflow: [
-      '1. POST /ssh/new with privateKey (raw PEM) -> get session_id',
-      '2. POST /ssh/SESSION_ID/exec {"command": "..."} -> start command',
-      '3. sleep 3; GET /ssh/SESSION_ID/output -> get output',
-      '4. Repeat 2-3 for more commands on same session',
-      '5. DELETE /ssh/SESSION_ID -> cleanup',
+      'STANDALONE MODE (recommended):',
+      '1. Set SSH_PROXY_API_KEY env var on the server',
+      '2. POST /targets {name, host, username, privateKey} → register target (one-time)',
+      '3. POST /connect {target:"vps1"} → get session_id',
+      '4. POST /SESSION_ID/exec {command:"..."} → get exec_id',
+      '5. GET /SESSION_ID/exec/EXEC_ID → poll results',
+      '6. DELETE /SESSION_ID → cleanup',
       '',
-      'Open-tool workflow (DeepSeek etc.):',
-      '1. POST /ssh/new with privateKey (needs curl/fetch - cannot use open tool)',
-      '2. GET /ssh/SESSION_ID/output?key=MIND_KEY → poll output',
-      '3. GET /ssh/SESSION_ID/close?key=MIND_KEY → cleanup'
-    ]
+      'OPEN-TOOL WORKFLOW (DeepSeek etc., no POST capability):',
+      '1. POST /targets with curl/fetch (needs JSON body, cannot use open tool)',
+      '2. GET /connect?target=vps1&key=KEY → get session_id',
+      '3. (Cannot exec — needs POST. Use a tool with POST capability for exec.)',
+      '4. GET /SESSION_ID/close?key=KEY → cleanup',
+    ],
   };
 
   // JSON format
@@ -873,29 +925,29 @@ app.get('/help', async (req, reply) => {
 
   // Plain text format (LLM-friendly)
   if (req.query.format === 'text') {
-    const text = `# SSH Proxy API - Self-Documenting Help
+    const text = `# SSH Proxy API - Self-Documenting Help (v${VERSION})
 
 ${docs.description}
 
-Base URL: ${docs.base_url}
-Auth: ${docs.auth.header}
-      ${docs.auth.query_param}
+Base URLs:
+  Standalone: ${docs.base_urls.standalone}
+  Via Synapse: ${docs.base_urls.via_synapse}
+
+Auth:
+  Header: ${docs.auth.header}
+  Query:  ${docs.auth.query_param}
+  Accepted keys: ${docs.auth.accepted_keys.join(', ')}
+
+Fallback behaviour:
+  ${docs.auth.fallback_behaviour}
 
 ## IMPORTANT NOTES
 ${docs.important_notes.map(n => '- ' + n).join('\n')}
 
-## ENDPOINTS
+## ENDPOINTS (both /X and /ssh/X work)
 
 ${docs.endpoints.map(e => `### ${e.method} ${e.path}
-${e.description}
-
-${e.body ? 'Body:\n' + Object.entries(e.body).map(([k,v]) => `  - ${k}: ${v}`).join('\n') : ''}
-
-${e.response ? 'Response:\n  ' + JSON.stringify(e.response) : ''}
-
-Example:
-  ${e.example_curl}
-`).join('\n')}
+${e.description}`).join('\n\n')}
 
 ## COMMON ERRORS
 ${Object.entries(docs.common_errors).map(([k,v]) => `- "${k}": ${v}`).join('\n')}
@@ -940,12 +992,17 @@ ${docs.typical_workflow.join('\n')}
 </head>
 <body>
 
-<h1>🔧 SSH Proxy API</h1>
-<p class="muted">Persistent SSH sessions for LLMs. No more paramiko reinstalls.</p>
+<h1>🔧 SSH Proxy API · Help <span class="muted" style="font-size:0.5em">v${VERSION}</span></h1>
+<p class="muted">Persistent SSH sessions for LLMs. Works standalone or via Synapse gateway.</p>
+
+${LOCAL_API_KEY
+  ? '<div class="ok"><strong>✅ Standalone mode active.</strong> Local API key configured — auth works without Synapse.</div>'
+  : '<div class="warn"><strong>⚠️ Synapse-dependent mode.</strong> Set <code>SSH_PROXY_API_KEY</code> env var to enable standalone auth.</div>'
+}
 
 <div class="critical">
 <strong>⚠️ Do NOT guess endpoint paths.</strong> Only the paths listed below exist.
-If you get a 404, call <code>GET /ssh/endpoints</code> to see all valid paths.
+Both <code>/X</code> and <code>/ssh/X</code> work. If you get a 404, call <code>GET /endpoints</code>.
 </div>
 
 <div class="warn">
@@ -953,173 +1010,186 @@ If you get a 404, call <code>GET /ssh/endpoints</code> to see all valid paths.
 Not base64-encoded, not <code>\\n</code>-escaped. Use <code>json.dumps()</code> in Python to properly serialize.
 </div>
 
-<h2>Quick Start (3 Steps)</h2>
+<h2>Quick Start (Standalone Mode)</h2>
 
-<h3>1. Create Session</h3>
-<pre><code>curl -X POST -H "Authorization: Bearer $MIND_KEY" \\
+<h3>1. Register Target (one-time, with curl)</h3>
+<pre><code>curl -X POST -H "Authorization: Bearer $SSH_PROXY_API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d "$(python3 -c 'import json; print(json.dumps({"host":"vps1.schaefer.zone","port":22,"username":"root","privateKey":open("/path/to/key").read()}))')" \\
-  https://synapse.schaefer.zone/ssh/new
+  -d '{"name":"vps1","host":"vps1.schaefer.zone","port":22,"username":"root","privateKey":"..."}' \\
+  https://ssh.proxy.schaefer.zone/targets</code></pre>
 
-# Response: {"status":"connected","session_id":"UUID","host":"...","username":"..."}</code></pre>
+<h3>2. Connect by Target Name</h3>
+<pre><code>curl -X POST -H "Authorization: Bearer $SSH_PROXY_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"target":"vps1"}' \\
+  https://ssh.proxy.schaefer.zone/connect
+# → {"status":"connected","session_id":"UUID","target":"vps1",...}</code></pre>
 
-<h3>2. Execute Commands</h3>
-<pre><code>curl -X POST -H "Authorization: Bearer $MIND_KEY" \\
+<h3>3. Execute Commands</h3>
+<pre><code>curl -X POST -H "Authorization: Bearer $SSH_PROXY_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"command":"hostname; whoami; ls -la /root"}' \\
-  https://synapse.schaefer.zone/ssh/SESSION_ID/exec
+  https://ssh.proxy.schaefer.zone/SESSION_ID/exec
 
-# Wait 2-3 seconds, then poll output:
-sleep 3
-curl -H "Authorization: Bearer $MIND_KEY" \\
-  https://synapse.schaefer.zone/ssh/SESSION_ID/output</code></pre>
+# Poll for results (no need to wait, but ok to sleep 1-2s):
+curl -H "Authorization: Bearer $SSH_PROXY_API_KEY" \\
+  https://ssh.proxy.schaefer.zone/SESSION_ID/exec/EXEC_ID</code></pre>
 
-<h3>3. Close Session</h3>
-<pre><code>curl -X DELETE -H "Authorization: Bearer $MIND_KEY" \\
-  https://synapse.schaefer.zone/ssh/SESSION_ID</code></pre>
+<h3>4. Close Session</h3>
+<pre><code>curl -X DELETE -H "Authorization: Bearer $SSH_PROXY_API_KEY" \\
+  https://ssh.proxy.schaefer.zone/SESSION_ID
+# OR via GET (for open-tool LLMs):
+curl "https://ssh.proxy.schaefer.zone/SESSION_ID/close?key=$SSH_PROXY_API_KEY"</code></pre>
 
 <h2>API Endpoints</h2>
 <table>
-  <tr><th>Method</th><th>Path</th><th>Description</th></tr>
-  <tr><td><span class="method POST">POST</span></td><td><code>/ssh/new</code></td><td>Create new SSH session</td></tr>
-  <tr><td><span class="method POST">POST</span></td><td><code>/ssh/:id/exec</code></td><td>Execute command</td></tr>
-  <tr><td><span class="method GET">GET</span></td><td><code>/ssh/:id/output</code></td><td>Poll output (after 2-3s)</td></tr>
-  <tr><td><span class="method GET">GET</span></td><td><code>/ssh/sessions</code></td><td>List active sessions</td></tr>
-  <tr><td><span class="method DELETE">DELETE</span></td><td><code>/ssh/:id</code></td><td>Close session</td></tr>
-  <tr><td><span class="method GET">GET</span></td><td><code>/ssh/:id/close?key=...</code></td><td>Close session via GET (DeepSeek etc.)</td></tr>
-  <tr><td><span class="method GET">GET</span></td><td><code>/health</code></td><td>Liveness check (no auth)</td></tr>
-  <tr><td><span class="method GET">GET</span></td><td><code>/help</code></td><td>This page (no auth)</td></tr>
+  <tr><th>Method</th><th>Path</th><th>Auth</th><th>Description</th></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/health</code></td><td>none</td><td>Liveness check (Docker)</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/endpoints</code></td><td>none</td><td>Machine-readable endpoint list</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/help</code></td><td>none</td><td>This page (HTML/Text/JSON)</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/targets</code></td><td>Bearer</td><td>Register SSH target</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/targets</code></td><td>Bearer</td><td>List targets (no keys!)</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/targets/:name</code></td><td>Bearer</td><td>Get one target</td></tr>
+  <tr><td><span class="method DELETE">DELETE</span></td><td><code>/targets/:name</code></td><td>Bearer</td><td>Delete target</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/connect</code></td><td>Bearer</td><td>Connect by target name</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/connect</code></td><td>Bearer</td><td>GET alternative (?target=)</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/new</code></td><td>Bearer</td><td>Create session (legacy)</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/:id/exec</code></td><td>Bearer</td><td>Execute command</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/exec/:execId</code></td><td>Bearer</td><td>Poll exec result</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/output</code></td><td>Bearer</td><td>Get session output</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/sessions</code></td><td>Bearer</td><td>List active sessions</td></tr>
+  <tr><td><span class="method DELETE">DELETE</span></td><td><code>/:id</code></td><td>Bearer</td><td>Close session</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/close</code></td><td>Bearer</td><td>Close via GET</td></tr>
 </table>
+<p class="muted">All paths also work with <code>/ssh/</code> prefix for backward compat with Synapse gateway.</p>
 
 <h2>Authentication</h2>
-<p>Every request (except <code>/health</code> and <code>/help</code>) requires:</p>
-<pre><code>Authorization: Bearer &lt;MIND_KEY&gt;</code></pre>
-<p>Or use query param: <code>?key=YOUR_MIND_KEY</code> (fallback for open-tool-only LLMs, rate-limited 60/min)</p>
-<p class="muted">Mind Key is verified against Synapse API. Get yours at <a href="https://synapse.schaefer.zone">synapse.schaefer.zone</a>.</p>
-
-<h2>POST /ssh/new - Body</h2>
-<table>
-  <tr><th>Field</th><th>Type</th><th>Required</th><th>Description</th></tr>
-  <tr><td><code>host</code></td><td>string</td><td>✅</td><td>Hostname or IP</td></tr>
-  <tr><td><code>port</code></td><td>number</td><td>❌ (default 22)</td><td>SSH port</td></tr>
-  <tr><td><code>username</code></td><td>string</td><td>✅</td><td>SSH username</td></tr>
-  <tr><td><code>privateKey</code></td><td>string</td><td>✅</td><td><strong>RAW PEM</strong> private key (with real newlines)</td></tr>
-</table>
+<p>Two accepted key types:</p>
+<ul>
+  ${LOCAL_API_KEY
+    ? '<li><strong>Local API key</strong> (SSH_PROXY_API_KEY) — works without Synapse</li>'
+    : '<li><em>Local API key mode DISABLED</em> (set SSH_PROXY_API_KEY)</li>'
+  }
+  <li><strong>Mind Key</strong> — verified against <a href="https://synapse.schaefer.zone">synapse.schaefer.zone</a></li>
+</ul>
+<p>Use as header: <code>Authorization: Bearer &lt;KEY&gt;</code> or query: <code>?key=&lt;KEY&gt;</code></p>
 
 <h2>Common Errors</h2>
-<div class="err">
-<strong>"Cannot parse privateKey: Unsupported key format"</strong><br>
-You sent <code>privateKey</code> as base64. Send it as <strong>RAW PEM string</strong>.
-</div>
-<div class="err">
-<strong>"All configured authentication methods failed"</strong><br>
-Your <code>privateKey</code> is malformed or wrong. Make sure newlines are real.
-</div>
-<div class="err">
-<strong>"session_not_found"</strong><br>
-Session ID is wrong or session already closed (30 min idle timeout).
-</div>
-
-<h2>Typical Workflow</h2>
-<ol>
-  <li><code>POST /ssh/new</code> with <code>privateKey</code> (raw PEM) → get <code>session_id</code></li>
-  <li><code>POST /ssh/SESSION_ID/exec</code> <code>{"command":"..."}</code> → start command</li>
-  <li><code>sleep 3; GET /ssh/SESSION_ID/output</code> → get output</li>
-  <li>Repeat 2-3 for more commands on same session</li>
-  <li><code>DELETE /ssh/SESSION_ID</code> → cleanup</li>
-</ol>
-
-<div class="ok">
-<strong>💡 Tip:</strong> Reuse the same session for multiple commands. Don't create a new session per command.
-</div>
-
-<h2>🔧 Limited HTTP Tools (DeepSeek etc.)</h2>
-<p>If your tool can only open URLs, add <code>?key=YOUR_MIND_KEY</code> to authenticate.</p>
-<pre><code>open https://synapse.schaefer.zone/ssh/sessions?key=YOUR_MIND_KEY
-open https://synapse.schaefer.zone/ssh/SESSION_ID/output?key=YOUR_MIND_KEY
-open https://synapse.schaefer.zone/ssh/SESSION_ID/close?key=YOUR_MIND_KEY
-open https://synapse.schaefer.zone/ssh/endpoints</code></pre>
-<p class="muted">Note: POST /ssh/new and POST /ssh/:id/exec need a JSON body — use curl for those.</p>
+<div class="err"><strong>"Cannot parse privateKey: Unsupported key format"</strong><br>Send privateKey as <strong>RAW PEM string</strong>, not base64.</div>
+<div class="err"><strong>"All configured authentication methods failed"</strong><br>Your privateKey is malformed. Make sure newlines are real.</div>
+<div class="err"><strong>"session_not_found"</strong><br>Session ID is wrong or session already closed (30 min idle timeout).</div>
+<div class="err"><strong>"auth_unavailable"</strong><br>Synapse is unreachable and no local API key is configured. Set <code>SSH_PROXY_API_KEY</code>.</div>
 
 <h2>Alternative Formats</h2>
-<p>This help page is also available as:</p>
 <ul>
   <li><a href="/help?format=text"><code>/help?format=text</code></a> - Plain text (LLM-friendly)</li>
   <li><a href="/help?format=json"><code>/help?format=json</code></a> - JSON (machine-readable)</li>
+  <li><a href="/endpoints"><code>/endpoints</code></a> - Compact endpoint list</li>
 </ul>
 
 <p class="muted" style="margin-top: 60px; padding-top: 20px; border-top: 1px solid #232834;">
-🔧 SSH Proxy API · Built by Super Z (Z.ai) for Michael Schäfer · 2026
+🔧 SSH Proxy API v${VERSION} · Built by Super Z (Z.ai) for Michael Schäfer · 2026
 </p>
 
 </body>
 </html>`);
-});
+}
 
-// ===== Endpoint Discovery =====
-const SSH_ENDPOINTS = {
-  service: 'SSH Proxy API',
-  version: '1.1.0',
-  base_url: 'https://synapse.schaefer.zone (via Synapse gateway)',
-  auth_method: 'Authorization: Bearer YOUR_MIND_KEY OR ?key=YOUR_MIND_KEY',
-  warning: 'ONLY the endpoints listed below exist. All other paths return 404. Do NOT guess or invent paths.',
-  endpoints: [
-    { method: 'POST', path: '/ssh/new', description: 'Create new SSH session (JSON body: {host, username, privateKey})', open_tool: false },
-    { method: 'POST', path: '/ssh/:id/exec', description: 'Execute command (JSON body: {command, timeout?})', open_tool: false },
-    { method: 'GET', path: '/ssh/:id/output', description: 'Poll command output (?key= for auth)', open_tool: true, open_url: '/ssh/SESSION_ID/output?key=YOUR_MIND_KEY' },
-    { method: 'GET', path: '/ssh/sessions', description: 'List active sessions (?key= for auth)', open_tool: true, open_url: '/ssh/sessions?key=YOUR_MIND_KEY' },
-    { method: 'DELETE', path: '/ssh/:id', description: 'Close SSH session', open_tool: false },
-    { method: 'GET', path: '/ssh/:id/close', description: 'Close session via GET (?key= for auth)', open_tool: true, open_url: '/ssh/SESSION_ID/close?key=YOUR_MIND_KEY' },
-    { method: 'GET', path: '/health', description: 'Liveness check (no auth)', open_tool: true, open_url: '/health' },
-    { method: 'GET', path: '/help', description: 'Full API documentation (no auth)', open_tool: true, open_url: '/help' },
-    { method: 'GET', path: '/ssh/endpoints', description: 'This endpoint list (no auth)', open_tool: true, open_url: '/ssh/endpoints' },
-  ],
-  non_existent_paths: [
-    '/ssh/list, /ssh/create, /ssh/connect, /ssh/status',
-    '/ssh/:id/status, /ssh/:id/info, /ssh/:id/result',
-    '/ssh/health, /ssh/ping, /ssh/version',
-    '/api/ssh/*, /v1/ssh/* (no versioned paths)',
-  ],
-};
+// ============================================================================
+// Route Registration
+// ============================================================================
+// Routes are registered twice:
+//   1. Without prefix (standalone mode, e.g. https://ssh.proxy.schaefer.zone/targets)
+//   2. With /ssh prefix (legacy mode, e.g. https://synapse.schaefer.zone/ssh/targets)
+// Both point to the SAME handler function, so behaviour is identical.
+// ============================================================================
 
-app.get('/ssh/endpoints', async (req, reply) => {
-  if (req.query?.format === 'text') {
-    const lines = [
-      '# SSH Proxy API - Valid Endpoints', '',
-      'WARNING: ONLY these endpoints exist. All other paths return 404.',
-      'Auth: Authorization: Bearer YOUR_MIND_KEY OR ?key=YOUR_MIND_KEY', '',
-    ];
-    for (const ep of SSH_ENDPOINTS.endpoints) {
-      const flag = ep.open_tool ? '[open-tool OK]' : '[needs curl]';
-      lines.push(`  ${ep.method.padEnd(7)} ${ep.path.padEnd(25)} ${flag.padEnd(17)} ${ep.description}`);
-    }
-    lines.push('', ...SSH_ENDPOINTS.non_existent_paths.map(l => '  ' + l));
-    return reply.type('text/plain').send(lines.join('\n'));
-  }
-  return reply.send(SSH_ENDPOINTS);
-});
+function registerRoutes(prefix = '') {
+  const p = prefix;
 
-// ===== 404 Catch-All =====
+  // Public routes (no auth)
+  app.get(`${p}/health`, handleHealth);
+  app.get(`${p}/status`, handleStatus);
+  app.get(`${p}/endpoints`, handleEndpointsList);
+
+  // Authenticated routes
+  app.post(`${p}/new`, handleNew);
+  app.post(`${p}/:id/exec`, handleExec);
+  app.get(`${p}/:id/exec/:execId`, handleExecPoll);
+  app.get(`${p}/:id/output`, handleOutput);
+  app.get(`${p}/sessions`, handleSessions);
+  app.delete(`${p}/:id`, handleClose);
+  app.get(`${p}/:id/close`, handleGetClose);
+  app.post(`${p}/targets`, handleTargetsCreate);
+  app.get(`${p}/targets`, handleTargetsList);
+  app.get(`${p}/targets/:name`, handleTargetsGet);
+  app.delete(`${p}/targets/:name`, handleTargetsDelete);
+  app.post(`${p}/connect`, handleConnect);
+  app.get(`${p}/connect`, handleConnectGet);
+}
+
+// Standalone routes (no prefix — preferred for direct access)
+registerRoutes('');
+
+// Legacy routes (/ssh/ prefix — for Synapse gateway backward compat)
+registerRoutes('/ssh');
+
+// Root routes (only one variant — no /ssh/ alias)
+app.get('/', handleLanding);
+app.get('/help', handleHelp);
+
+// ============================================================================
+// 404 Catch-All
+// ============================================================================
+
 app.setNotFoundHandler((req, reply) => {
-  const path = req.url;
+  const reqPath = req.url;
   reply.code(404).send({
     error: 'not_found',
-    path,
-    message: `The endpoint ${path} does not exist. Do NOT guess paths.`,
-    hint: 'Call GET /ssh/endpoints to see ALL valid endpoints, or GET /help for full documentation.',
-    auth: 'Use ?key=YOUR_MIND_KEY or Authorization: Bearer YOUR_MIND_KEY',
+    path: reqPath,
+    message: `The endpoint ${reqPath} does not exist. Do NOT guess paths.`,
+    hint: 'Call GET /endpoints to see ALL valid endpoints, or GET /help for full documentation.',
+    auth: 'Use ?key=YOUR_KEY or Authorization: Bearer YOUR_KEY',
     quick_start: {
-      sessions: '/ssh/sessions?key=YOUR_MIND_KEY',
-      output: '/ssh/SESSION_ID/output?key=YOUR_MIND_KEY',
-      close: '/ssh/SESSION_ID/close?key=YOUR_MIND_KEY',
-      endpoints: '/ssh/endpoints',
+      health: '/health',
+      endpoints: '/endpoints',
+      help: '/help',
+      targets: '/targets?key=YOUR_KEY',
+      sessions: '/sessions?key=YOUR_KEY',
     },
   });
 });
 
-app.listen({ host: HOST, port: PORT }).then(() => {
-  app.log.info(`🔧 SSH Proxy listening on ${HOST}:${PORT}`);
-}).catch(err => {
-  app.log.error({ err }, 'failed to start');
-  process.exit(1);
-});
+// ============================================================================
+// Start Server + Exports (for testing)
+// ============================================================================
+
+// Detect "main module" — only auto-start when run directly via `node server.js`
+const isMainModule = import.meta.url === `file://${process.argv[1]}`;
+
+if (isMainModule) {
+  app.listen({ host: HOST, port: PORT }).then(() => {
+    app.log.info(`🔧 SSH Proxy v${VERSION} listening on ${HOST}:${PORT}`);
+    if (LOCAL_API_KEY) {
+      app.log.info('✅ Standalone mode: SSH_PROXY_API_KEY is set — local API key auth available (works without Synapse)');
+    } else {
+      app.log.warn('⚠️ Synapse-dependent mode: SSH_PROXY_API_KEY is NOT set — auth will fail when Synapse is down. Set SSH_PROXY_API_KEY to enable standalone mode.');
+    }
+  }).catch(err => {
+    app.log.error({ err }, 'failed to start');
+    process.exit(1);
+  });
+}
+
+// Export for testing / programmatic use
+export {
+  app,
+  authMindKey,
+  sessions,
+  execs,
+  getTargets,
+  saveTargets,
+  LOCAL_API_KEY,
+  VERSION,
+  isMainModule,
+};

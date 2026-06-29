@@ -1,6 +1,33 @@
 # SSH Proxy API - Help
 
-Persistent SSH sessions for LLMs. No more paramiko reinstalls.
+Persistent SSH sessions for LLMs. Works standalone (with `SSH_PROXY_API_KEY`)
+or via Synapse gateway.
+
+## Auth Modes
+
+### Standalone (recommended)
+
+Set `SSH_PROXY_API_KEY` env var on the server. Clients authenticate with that key:
+
+```
+Authorization: Bearer <SSH_PROXY_API_KEY>
+```
+
+No Synapse call needed. Works even if Synapse is down.
+
+### Synapse-dependent (legacy)
+
+If `SSH_PROXY_API_KEY` is NOT set, every request is verified against Synapse:
+
+```
+Authorization: Bearer <MIND_KEY>
+```
+
+Get your Mind Key at https://synapse.schaefer.zone.
+
+### Hybrid (best of both)
+
+Set `SSH_PROXY_API_KEY` AND allow Mind Key auth. Both keys are accepted.
 
 ## Important Notes
 
@@ -9,69 +36,135 @@ Persistent SSH sessions for LLMs. No more paramiko reinstalls.
 - NOT `\\n`-escaped in JSON
 - Use `json.dumps()` in Python to properly serialize
 
-## Quick Start (3 Steps)
+⚠️ **Both `/X` and `/ssh/X` paths work.** Examples:
+- `/targets` and `/ssh/targets`
+- `/connect` and `/ssh/connect`
+- `/:id/exec` and `/ssh/:id/exec`
 
-### 1. Create Session
+## Quick Start (Standalone Mode, 4 Steps)
+
+### 1. Start the service
 
 ```bash
-curl -X POST -H "Authorization: Bearer $MIND_KEY" \
-  -H "Content-Type: application/json" \
-  -d "$(python3 -c 'import json; print(json.dumps({"host":"vps1.schaefer.zone","port":22,"username":"root","privateKey":open("/path/to/key").read()}))')" \
-  https://synapse.schaefer.zone/ssh/new
-
-# Response: {"status":"connected","session_id":"UUID","host":"...","username":"..."}
+docker run -p 12900:12900 \
+  -e SSH_PROXY_API_KEY=your-secret-key \
+  -v $(pwd)/data:/app/data \
+  ssh-proxy-api
 ```
 
-### 2. Execute Commands
+### 2. Register SSH target (one-time)
 
 ```bash
-curl -X POST -H "Authorization: Bearer $MIND_KEY" \
+curl -X POST -H "Authorization: Bearer your-secret-key" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"vps1","host":"vps1.schaefer.zone","port":22,"username":"root","privateKey":"..."}' \
+  https://ssh.proxy.schaefer.zone/targets
+
+# Response: {"status":"created","target":"vps1","host":"...","username":"..."}
+```
+
+### 3. Connect by target name
+
+```bash
+curl -X POST -H "Authorization: Bearer your-secret-key" \
+  -H "Content-Type: application/json" \
+  -d '{"target":"vps1"}' \
+  https://ssh.proxy.schaefer.zone/connect
+
+# Response: {"status":"connected","session_id":"UUID","target":"vps1","host":"...","username":"..."}
+```
+
+### 4. Execute commands and poll results
+
+```bash
+# Start command (returns immediately with exec_id)
+curl -X POST -H "Authorization: Bearer your-secret-key" \
   -H "Content-Type: application/json" \
   -d '{"command":"hostname; whoami; ls -la /root"}' \
-  https://synapse.schaefer.zone/ssh/SESSION_ID/exec
+  https://ssh.proxy.schaefer.zone/SESSION_ID/exec
 
-# Wait 2-3 seconds, then poll output:
+# Poll result (no need to wait, but ok to sleep 1-2s)
 sleep 3
-curl -H "Authorization: Bearer $MIND_KEY" \
-  https://synapse.schaefer.zone/ssh/SESSION_ID/output
+curl -H "Authorization: Bearer your-secret-key" \
+  https://ssh.proxy.schaefer.zone/SESSION_ID/exec/EXEC_ID
+
+# Response: {"status":"completed","output":"...","exit_code":0,"duration_ms":1234}
 ```
 
-### 3. Close Session
+### 5. Close session
 
 ```bash
-curl -X DELETE -H "Authorization: Bearer $MIND_KEY" \
-  https://synapse.schaefer.zone/ssh/SESSION_ID
+curl -X DELETE -H "Authorization: Bearer your-secret-key" \
+  https://ssh.proxy.schaefer.zone/SESSION_ID
+
+# OR via GET (for open-tool LLMs):
+curl "https://ssh.proxy.schaefer.zone/SESSION_ID/close?key=your-secret-key"
 ```
 
 ## API Endpoints
 
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/ssh/new` | Create new SSH session |
-| POST | `/ssh/:id/exec` | Execute command |
-| GET | `/ssh/:id/output` | Poll output (after 2-3s) |
-| GET | `/ssh/sessions` | List active sessions |
-| DELETE | `/ssh/:id` | Close session |
-| GET | `/health` | Liveness check (no auth) |
-| GET | `/help` | This documentation (no auth) |
+All paths also work with `/ssh/` prefix (legacy, for Synapse gateway).
+
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| GET  | `/` | none | HTML landing page |
+| GET  | `/health` | none | Liveness check (Docker healthcheck) |
+| GET  | `/status` | none | Redirect to `/health` |
+| GET  | `/help` | none | This documentation (HTML/Text/JSON) |
+| GET  | `/endpoints` | none | Machine-readable endpoint list |
+| POST | `/new` | Bearer | Create SSH session with explicit credentials (legacy) |
+| POST | `/:id/exec` | Bearer | Execute command (async) |
+| GET  | `/:id/exec/:execId` | Bearer | Poll exec status and output |
+| GET  | `/:id/output` | Bearer | Get session output buffer |
+| GET  | `/sessions` | Bearer | List active sessions |
+| DELETE | `/:id` | Bearer | Close session |
+| GET  | `/:id/close` | Bearer | Close session via GET |
+| POST | `/targets` | Bearer | Register SSH target (saves credentials locally) |
+| GET  | `/targets` | Bearer | List all targets (no credentials exposed) |
+| GET  | `/targets/:name` | Bearer | Get one target (no credentials exposed) |
+| DELETE | `/targets/:name` | Bearer | Delete target |
+| POST | `/connect` | Bearer | Connect by target name |
+| GET  | `/connect` | Bearer | GET alternative (`?target=vps1`) |
 
 ## Authentication
 
-Every request (except `/health` and `/help`) requires:
+Every request (except `/health`, `/endpoints`, `/help`, `/`) requires:
+
 ```
-Authorization: Bearer <MIND_KEY>
+Authorization: Bearer <KEY>
 ```
 
-Mind Key is verified against Synapse API. Get yours at https://synapse.schaefer.zone.
+Or use query param: `?key=<KEY>` (fallback for open-tool-only LLMs, rate-limited 60/min)
 
-## POST /ssh/new - Body
+**Accepted keys:**
+- **Local API key** (if `SSH_PROXY_API_KEY` env var is set on the server) — no Synapse call
+- **Mind Key** — verified against https://synapse.schaefer.zone/memory/stats
+
+## POST /targets - Body
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
+| `name` | string | ✅ | Target name (`[a-zA-Z0-9_-]`, max 64 chars) |
 | `host` | string | ✅ | Hostname or IP |
 | `port` | number | ❌ (default 22) | SSH port |
 | `username` | string | ✅ | SSH username |
-| `privateKey` | string | ✅ | **RAW PEM** private key (with real newlines) |
+| `privateKey` | string | ✅* | **RAW PEM** private key (with real newlines) |
+| `password` | string | ✅* | Password auth (alternative to privateKey) |
+
+*Provide either `privateKey` OR `password`.
+
+## POST /connect - Body
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `target` | string | ✅ | Name of pre-registered target |
+
+## POST /:id/exec - Body
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `command` | string | ✅ | Bash command to execute |
+| `timeout` | number | ❌ (default 300) | Timeout in seconds |
 
 ## Common Errors
 
@@ -84,20 +177,42 @@ Your `privateKey` is malformed or wrong. Make sure newlines are real.
 ### "session_not_found"
 Session ID is wrong or session already closed (30 min idle timeout).
 
-### "invalid_token"
-Mind Key not provided or invalid. Check Authorization header.
+### "invalid_mind_key"
+Key is neither the configured local API key nor a valid Mind Key.
+
+### "auth_unavailable"
+Synapse is unreachable AND `SSH_PROXY_API_KEY` is not set. Set the env var
+to enable standalone mode.
+
+### "target_not_found"
+No target registered with that name. Register via `POST /targets`.
+
+### "session_busy"
+A command is already running on this session. Poll `GET /:id/exec/:execId`
+for results, or open a new session.
 
 ## Typical Workflow
 
-1. `POST /ssh/new` with `privateKey` (raw PEM) → get `session_id`
-2. `POST /ssh/SESSION_ID/exec` `{"command":"..."}` → start command
-3. `sleep 3; GET /ssh/SESSION_ID/output` → get output
-4. Repeat 2-3 for more commands on same session
-5. `DELETE /ssh/SESSION_ID` → cleanup
+### Standalone Mode (recommended)
+
+1. Set `SSH_PROXY_API_KEY` env var on the server
+2. `POST /targets` `{name, host, username, privateKey}` → register target (one-time)
+3. `POST /connect` `{target:"vps1"}` → get session_id
+4. `POST /SESSION_ID/exec` `{command:"..."}` → get exec_id
+5. `GET /SESSION_ID/exec/EXEC_ID` → poll results
+6. `DELETE /SESSION_ID` → cleanup
+
+### Open-Tool Workflow (DeepSeek etc., no POST capability)
+
+1. `POST /targets` with curl/fetch (needs JSON body, cannot use open tool)
+2. `GET /connect?target=vps1&key=KEY` → get session_id
+3. (Cannot exec — needs POST. Use a tool with POST capability for exec.)
+4. `GET /SESSION_ID/close?key=KEY` → cleanup
 
 ## Tip
 
 💡 Reuse the same session for multiple commands. Don't create a new session per command.
+💡 Prefer `/targets` + `/connect` over `/new` — keeps privateKey out of every request.
 
 ## Alternative Formats
 
@@ -105,3 +220,4 @@ This help page is also available as:
 - `/help` (default) - HTML page
 - `/help?format=text` - Plain text (LLM-friendly)
 - `/help?format=json` - JSON (machine-readable)
+- `/endpoints` - Compact endpoint list (JSON or `?format=text`)
