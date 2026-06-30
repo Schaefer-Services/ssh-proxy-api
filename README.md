@@ -155,14 +155,14 @@ und `/ssh/X` (legacy via Synapse-Gateway). Beide rufen denselben Handler auf.
 | GET  | `/status` | none | Redirect auf `/health` |
 | GET  | `/help` | none | Hilfe-Seite (HTML/Text/JSON via `?format=`) |
 | GET  | `/endpoints` | none | Maschinenlesbare Endpoint-Liste |
-| POST | `/new` | Bearer | Neue SSH-Session (privateKey im Body) – legacy |
+| POST | `/new` | Bearer | Neue SSH-Session (JSON: host, port?, username, privateKey/password. port default 22) |
 | POST | `/:id/exec` | Bearer | Kommando ausführen (async, liefert exec_id) |
 | GET  | `/:id/exec/:execId` | Bearer | Exec-Status und Output pollen |
 | GET  | `/:id/output` | Bearer | Aktuellen Output der Session lesen |
 | GET  | `/sessions` | Bearer | Aktive Sessions auflisten |
 | DELETE | `/:id` | Bearer | Session schließen |
 | GET  | `/:id/close` | Bearer | Session schließen (GET-Alternative) |
-| POST | `/targets` | Bearer | SSH-Target registrieren (Credentials lokal speichern) |
+| POST | `/targets` | Bearer | SSH-Target registrieren (JSON: name, host, port?, username, privateKey. port default 22) |
 | GET  | `/targets` | Bearer | Alle Targets auflisten (ohne Credentials) |
 | GET  | `/targets/:name` | Bearer | Ein Target abfragen (ohne Credentials) |
 | DELETE | `/targets/:name` | Bearer | Target löschen |
