@@ -21,7 +21,7 @@ const LOCAL_API_KEY = process.env.SSH_PROXY_API_KEY || null;
 const SYNAPSE_AUTH_URL = process.env.SYNAPSE_AUTH_URL || 'https://synapse.schaefer.zone/memory/stats';
 const SYNAPSE_AUTH_TIMEOUT_MS = parseInt(process.env.SYNAPSE_AUTH_TIMEOUT_MS || '5000', 10);
 
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 
 // ============================================================================
 // App Setup
@@ -1223,6 +1223,58 @@ if (isMainModule) {
     process.exit(1);
   });
 }
+
+// ============================================================================
+// STABILITY: Global error handlers — prevent silent crashes from hanging
+// the SSH Proxy. Without these, an unhandled promise rejection (e.g. from
+// an SSH connection error, a stream 'error' event with no listener, or a
+// crypto operation) can crash the process or leave it in a half-broken
+// state where /health hangs indefinitely.
+//
+// Symptom observed 2026-07-01: SSH Proxy /health timed out (30s) while
+// Synapse on the same host returned 502 then recovered. SSH Proxy container
+// was likely still "Up" but event-loop blocked. These handlers + the new
+// Docker HEALTHCHECK (in Dockerfile) will let Swarm detect and restart it.
+// ============================================================================
+let uncaughtCount = 0;
+let uncaughtWindowStart = Date.now();
+const UNCAUGHT_EXIT_THRESHOLD = 5;
+const UNCAUGHT_WINDOW_MS = 60_000;
+
+process.on('unhandledRejection', (reason) => {
+  // Log but don't crash — SSH connections fire many async events, and a
+  // single unhandled rejection (e.g. stream error after client disconnect)
+  // should not kill the whole proxy.
+  try {
+    app.log.error({ reason: reason instanceof Error ? reason.message : String(reason), stack: reason instanceof Error ? reason.stack : undefined }, 'unhandledRejection (continuing)');
+  } catch {
+    console.error('[FALLBACK] unhandledRejection:', reason);
+  }
+});
+
+process.on('uncaughtException', (err) => {
+  const now = Date.now();
+  if (now - uncaughtWindowStart > UNCAUGHT_WINDOW_MS) {
+    uncaughtCount = 0;
+    uncaughtWindowStart = now;
+  }
+  uncaughtCount++;
+
+  try {
+    app.log.error({ err, uncaughtCount, threshold: UNCAUGHT_EXIT_THRESHOLD }, 'uncaughtException (continuing if under threshold)');
+  } catch {
+    console.error('[FALLBACK] uncaughtException:', err);
+  }
+
+  if (uncaughtCount >= UNCAUGHT_EXIT_THRESHOLD) {
+    try {
+      app.log.fatal({ uncaughtCount, windowMs: UNCAUGHT_WINDOW_MS }, 'uncaughtException threshold exceeded — exiting for clean restart');
+    } catch {
+      console.error('[FATAL] uncaughtException threshold exceeded — exiting');
+    }
+    setTimeout(() => process.exit(1), 200).unref();
+  }
+});
 
 // Export for testing / programmatic use
 export {
