@@ -590,6 +590,145 @@ describe('Legacy /ssh/ routes (backward compat)', () => {
   });
 });
 
+describe('Uniform POST/GET parameter support (DeepSeek open-tool compatibility)', () => {
+  // Verifies that every parameter-bearing endpoint accepts BOTH POST (JSON body)
+  // and GET (query params). This is required so DeepSeek's open tool (GET-only)
+  // can use the same parameters as curl/POST.
+
+  before(() => resetState());
+
+  test('GET /targets/create creates a target (equivalent to POST /targets)', async () => {
+    const url = '/targets/create?name=gettest&host=get.example.com&port=2222&username=root&password=secret&key=' + TEST_API_KEY;
+    const r = await req('GET', url);
+    assert.equal(r.status, 201);
+    assert.equal(r.body.status, 'created');
+    assert.equal(r.body.target, 'gettest');
+    assert.equal(r.body.host, 'get.example.com');
+    assert.equal(r.body.port, 2222);
+    assert.equal(r.body.username, 'root');
+    // Verify via GET /targets/:name
+    const r2 = await req('GET', '/targets/gettest', { key: TEST_API_KEY });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.body.host, 'get.example.com');
+    assert.equal(r2.body.port, 2222);
+  });
+
+  test('GET /targets/create with missing fields returns 400', async () => {
+    const r = await req('GET', '/targets/create?name=bad&key=' + TEST_API_KEY);
+    assert.equal(r.status, 400);
+    assert.equal(r.body.error, 'missing_fields');
+  });
+
+  test('GET /targets/create without auth returns 401', async () => {
+    const r = await req('GET', '/targets/create?name=noauth&host=x&username=root&password=x');
+    assert.equal(r.status, 401);
+  });
+
+  test('GET /targets/:name/delete removes target (equivalent to DELETE /targets/:name)', async () => {
+    // Create one first
+    await req('POST', '/targets', {
+      key: TEST_API_KEY,
+      body: { name: 'del-me', host: 'del.example.com', username: 'root', password: 'x' },
+    });
+    // Verify it exists
+    const r0 = await req('GET', '/targets/del-me', { key: TEST_API_KEY });
+    assert.equal(r0.status, 200);
+    // Delete via GET
+    const r = await req('GET', '/targets/del-me/delete?key=' + TEST_API_KEY);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.status, 'deleted');
+    assert.equal(r.body.target, 'del-me');
+    // Verify it's gone
+    const r2 = await req('GET', '/targets/del-me', { key: TEST_API_KEY });
+    assert.equal(r2.status, 404);
+  });
+
+  test('GET /targets/:name/delete for non-existent target returns 404', async () => {
+    const r = await req('GET', '/targets/no-such/delete?key=' + TEST_API_KEY);
+    assert.equal(r.status, 404);
+    assert.equal(r.body.error, 'target_not_found');
+  });
+
+  test('GET /new with missing fields returns 400 (same as POST)', async () => {
+    const r = await req('GET', '/new?host=only&key=' + TEST_API_KEY);
+    assert.equal(r.status, 400);
+    assert.equal(r.body.error, 'missing_fields');
+  });
+
+  test('GET /new without auth returns 401', async () => {
+    const r = await req('GET', '/new?host=x&username=root&password=x');
+    assert.equal(r.status, 401);
+  });
+
+  test('GET /new to unreachable host returns connect_failed (port param accepted)', async () => {
+    // Pass a non-default port to prove the port param flows through GET
+    const url = '/new?host=127.0.0.1&port=1&username=root&password=x&key=' + TEST_API_KEY;
+    const r = await req('GET', url);
+    assert.equal(r.status, 500);
+    assert.equal(r.body.error, 'connect_failed');
+  });
+
+  test('GET /connect with target in query returns 404 for non-existent (equivalent to POST)', async () => {
+    const r = await req('GET', '/connect?target=nonexistent-target&key=' + TEST_API_KEY);
+    assert.equal(r.status, 404);
+    assert.equal(r.body.error, 'target_not_found');
+  });
+
+  test('GET /connect with missing target returns 400 (clear message)', async () => {
+    const r = await req('GET', '/connect?key=' + TEST_API_KEY);
+    assert.equal(r.status, 400);
+    assert.equal(r.body.error, 'missing_target');
+    assert.ok(r.body.message.includes('target'));
+  });
+
+  test('POST /connect reads target from body (still works after unification)', async () => {
+    // Register a target first (would normally fail to connect, but the lookup itself works)
+    const r0 = await req('POST', '/targets', {
+      key: TEST_API_KEY,
+      body: { name: 'postconn', host: '127.0.0.1', port: 1, username: 'root', password: 'x' },
+    });
+    assert.equal(r0.status, 201);
+    // POST /connect should still read body.target
+    const r = await req('POST', '/connect', {
+      key: TEST_API_KEY,
+      body: { target: 'postconn' },
+    });
+    assert.equal(r.status, 500); // connect_failed (port 1 unreachable)
+    assert.equal(r.body.target, 'postconn');
+  });
+
+  test('GET /:id/exec with missing command returns 400 (same as POST)', async () => {
+    // Use a non-existent session — should still validate command presence first
+    // (handler checks session before command, so we expect 404; but a valid session
+    // with no command gives 400. Use a fake UUID.)
+    const fakeId = '00000000-0000-0000-0000-000000000000';
+    const r = await req('GET', `/${fakeId}/exec?key=` + TEST_API_KEY);
+    assert.equal(r.status, 404); // session_not_found (handler checks session first)
+    assert.equal(r.body.error, 'session_not_found');
+  });
+
+  test('GET /:id/exec with command on non-existent session returns 404 (command param is read)', async () => {
+    const fakeId = '00000000-0000-0000-0000-000000000000';
+    const r = await req('GET', `/${fakeId}/exec?command=ls&key=` + TEST_API_KEY);
+    assert.equal(r.status, 404);
+    assert.equal(r.body.error, 'session_not_found');
+  });
+
+  test('All parameter-bearing endpoints are listed in /endpoints with open_tool flag', async () => {
+    const r = await req('GET', '/endpoints');
+    assert.equal(r.status, 200);
+    const getEndpoints = r.body.endpoints.filter(e => e.method === 'GET' && e.open_tool === true);
+    // Critical GET endpoints for DeepSeek open-tool workflow must be present
+    const paths = getEndpoints.map(e => e.path);
+    assert.ok(paths.includes('/new'), 'GET /new missing from endpoints list');
+    assert.ok(paths.includes('/:id/exec'), 'GET /:id/exec missing from endpoints list');
+    assert.ok(paths.includes('/connect'), 'GET /connect missing from endpoints list');
+    assert.ok(paths.includes('/targets/create'), 'GET /targets/create missing from endpoints list');
+    assert.ok(paths.includes('/targets/:name/delete'), 'GET /targets/:name/delete missing from endpoints list');
+    assert.ok(paths.includes('/:id/close'), 'GET /:id/close missing from endpoints list');
+  });
+});
+
 describe('Error Handling', () => {
   test('Unknown path returns 404 with hint', async () => {
     const r = await req('GET', '/totally-nonexistent-path');

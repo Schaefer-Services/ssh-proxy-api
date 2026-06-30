@@ -105,6 +105,10 @@ curl "https://ssh.proxy.schaefer.zone/SESSION_ID/close?key=your-secret-key"
 
 All paths also work with `/ssh/` prefix (legacy, for Synapse gateway).
 
+> **v1.3.0:** Every parameter-bearing endpoint accepts BOTH POST (JSON body)
+> AND GET (query params). POST preferred for curl, GET required for DeepSeek
+> open tool.
+
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | GET  | `/` | none | HTML landing page |
@@ -112,19 +116,23 @@ All paths also work with `/ssh/` prefix (legacy, for Synapse gateway).
 | GET  | `/status` | none | Redirect to `/health` |
 | GET  | `/help` | none | This documentation (HTML/Text/JSON) |
 | GET  | `/endpoints` | none | Machine-readable endpoint list |
-| POST | `/new` | Bearer | Create SSH session with explicit credentials (legacy) |
-| POST | `/:id/exec` | Bearer | Execute command (async) |
+| POST | `/new` | Bearer | Create SSH session (JSON body: host, port?, username, privateKey/password) |
+| GET  | `/new` | Bearer | **(v1.3.0)** Same via GET (`?host=&port=&username=&privateKey=&key=`) |
+| POST | `/:id/exec` | Bearer | Execute command (JSON body: command, timeout?) |
+| GET  | `/:id/exec` | Bearer | **(v1.3.0)** Same via GET (`?command=&timeout=&key=`) |
 | GET  | `/:id/exec/:execId` | Bearer | Poll exec status and output |
 | GET  | `/:id/output` | Bearer | Get session output buffer |
 | GET  | `/sessions` | Bearer | List active sessions |
 | DELETE | `/:id` | Bearer | Close session |
-| GET  | `/:id/close` | Bearer | Close session via GET |
-| POST | `/targets` | Bearer | Register SSH target (saves credentials locally) |
+| GET  | `/:id/close` | Bearer | Close session via GET (alternative to DELETE) |
+| POST | `/targets` | Bearer | Register SSH target (JSON body: name, host, port?, username, privateKey) |
+| GET  | `/targets/create` | Bearer | **(v1.3.0)** Same via GET (`?name=&host=&port=&username=&privateKey=&key=`) |
 | GET  | `/targets` | Bearer | List all targets (no credentials exposed) |
 | GET  | `/targets/:name` | Bearer | Get one target (no credentials exposed) |
 | DELETE | `/targets/:name` | Bearer | Delete target |
-| POST | `/connect` | Bearer | Connect by target name |
-| GET  | `/connect` | Bearer | GET alternative (`?target=vps1`) |
+| GET  | `/targets/:name/delete` | Bearer | **(v1.3.0)** Delete target via GET (alternative to DELETE) |
+| POST | `/connect` | Bearer | Connect by target name (JSON body: {target}) |
+| GET  | `/connect` | Bearer | GET alternative (`?target=vps1&key=...`) |
 
 ## Authentication
 
@@ -153,11 +161,16 @@ Or use query param: `?key=<KEY>` (fallback for open-tool-only LLMs, rate-limited
 
 *Provide either `privateKey` OR `password`.
 
+> **GET alternative (v1.3.0):** `/targets/create?name=&host=&port=&username=&privateKey=&key=`
+> (works, but privateKey in URLs is ugly — POST preferred for curl)
+
 ## POST /connect - Body
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `target` | string | ✅ | Name of pre-registered target |
+
+> **GET alternative:** `/connect?target=vps1&key=...`
 
 ## POST /:id/exec - Body
 
@@ -165,6 +178,8 @@ Or use query param: `?key=<KEY>` (fallback for open-tool-only LLMs, rate-limited
 |-------|------|----------|-------------|
 | `command` | string | ✅ | Bash command to execute |
 | `timeout` | number | ❌ (default 300) | Timeout in seconds |
+
+> **GET alternative (v1.3.0):** `/:id/exec?command=...&timeout=...&key=...`
 
 ## Common Errors
 
@@ -193,7 +208,7 @@ for results, or open a new session.
 
 ## Typical Workflow
 
-### Standalone Mode (recommended)
+### Standalone Mode with curl (recommended)
 
 1. Set `SSH_PROXY_API_KEY` env var on the server
 2. `POST /targets` `{name, host, username, privateKey}` → register target (one-time)
@@ -202,12 +217,18 @@ for results, or open a new session.
 5. `GET /SESSION_ID/exec/EXEC_ID` → poll results
 6. `DELETE /SESSION_ID` → cleanup
 
-### Open-Tool Workflow (DeepSeek etc., no POST capability)
+### Open-Tool Workflow (DeepSeek etc., GET-only)
 
-1. `POST /targets` with curl/fetch (needs JSON body, cannot use open tool)
-2. `GET /connect?target=vps1&key=KEY` → get session_id
-3. (Cannot exec — needs POST. Use a tool with POST capability for exec.)
+Since **v1.3.0**, every parameter-bearing endpoint accepts GET with query params.
+Only the initial target registration needs curl (POST /targets) because privateKey
+is too large for URLs.
+
+0. `POST /targets` with curl (one-time — privateKey too large for URL)
+1. `GET /connect?target=vps1&key=KEY` → get session_id
+2. `GET /SESSION_ID/exec?command=hostname&key=KEY` → start command, get exec_id
+3. `GET /SESSION_ID/exec/EXEC_ID?key=KEY` → poll results
 4. `GET /SESSION_ID/close?key=KEY` → cleanup
+5. `GET /targets/vps1/delete?key=KEY` → delete target if no longer needed
 
 ## Tip
 

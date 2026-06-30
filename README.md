@@ -8,7 +8,13 @@ LLM-Agenten bereitstellt. Anstatt bei jedem Kommando eine neue SSH-Verbindung
 aufzubauen (wie bei paramiko), öffnet der Agent einmal eine Session und führt
 darüber beliebig viele Kommandos asynchron aus.
 
-**v1.2.0 – Standalone Mode:** Der Dienst kann jetzt komplett ohne Synapse
+**v1.3.0 – Uniform POST/GET:** Jeder parametertragende Endpoint akzeptiert
+jetzt **sowohl POST (JSON-Body) als auch GET (Query-Params)**. Das ermöglicht
+DeepSeeks "open"-Tool (das nur GET mit Query-Params kann) denselben Workflow
+zu nutzen wie curl mit POST. Neu hinzugekommen: `GET /targets/:name/delete`
+(Alternative zu `DELETE`), `GET /new`, `GET /:id/exec`, `GET /targets/create`.
+
+**v1.2.0 – Standalone Mode:** Der Dienst kann komplett ohne Synapse
 betrieben werden. Wenn die Umgebungsvariable `SSH_PROXY_API_KEY` gesetzt ist,
 wird dieser Key als Alternative zum Mind Key akzeptiert – ohne dass eine
 Verifikation gegen die Synapse-API nötig ist. Wenn Synapse down ist, funktioniert
@@ -22,7 +28,11 @@ Live:
 
 ## Features
 
-- **Standalone Mode (NEU v1.2.0)** – Lokaler API-Key (`SSH_PROXY_API_KEY`)
+- **Uniform POST/GET (NEU v1.3.0)** – Jeder parametertragende Endpoint
+  akzeptiert **POST (JSON-Body) für curl** UND **GET (Query-Params) für
+  DeepSeek-Open-Tool**. Beispiel: `/new`, `/:id/exec`, `/connect`,
+  `/targets/create`, `/targets/:name/delete`.
+- **Standalone Mode (v1.2.0)** – Lokaler API-Key (`SSH_PROXY_API_KEY`)
   als Alternative zum Mind Key. Auth funktioniert ohne Synapse.
 - **Persistente SSH-Sessions** – eine Verbindung, viele Kommandos
 - **Asynchrone Exec** – POST `/:id/exec` kehrt sofort mit `exec_id` zurück,
@@ -32,8 +42,9 @@ Live:
 - **Dual Auth** – Lokaler API-Key (standalone) ODER Mind Key (via Synapse)
 - **Query-Param-Auth** – Fallback für LLMs ohne Header-Support (DeepSeek
   „open"-Tool): `?key=KEY` mit Rate-Limit (60/min pro IP)
-- **GET-Alternativen** – `/:id/close`, `/connect` als GET für LLMs
-  ohne POST/DELETE
+- **GET-Alternativen für DELETE** – `/:id/close` (statt `DELETE /:id`),
+  `/targets/:name/delete` (statt `DELETE /targets/:name`) für LLMs
+  ohne DELETE-Methode
 - **Dual Routes** – Alle Endpoints existieren sowohl als `/X` (standalone)
   als auch als `/ssh/X` (legacy, via Synapse-Gateway)
 - **Auto-Cleanup** – Sessions werden nach 30 Min Inaktivität automatisch
@@ -155,19 +166,27 @@ und `/ssh/X` (legacy via Synapse-Gateway). Beide rufen denselben Handler auf.
 | GET  | `/status` | none | Redirect auf `/health` |
 | GET  | `/help` | none | Hilfe-Seite (HTML/Text/JSON via `?format=`) |
 | GET  | `/endpoints` | none | Maschinenlesbare Endpoint-Liste |
-| POST | `/new` | Bearer | Neue SSH-Session (JSON: host, port?, username, privateKey/password. port default 22) |
-| POST | `/:id/exec` | Bearer | Kommando ausführen (async, liefert exec_id) |
+| POST | `/new` | Bearer | Neue SSH-Session (JSON-Body: host, port?, username, privateKey/password. port default 22) |
+| GET  | `/new` | Bearer | **(v1.3.0)** Dasselbe via GET (`?host=&port=&username=&privateKey=&key=`) |
+| POST | `/:id/exec` | Bearer | Kommando ausführen (async, JSON-Body: command, timeout?) |
+| GET  | `/:id/exec` | Bearer | **(v1.3.0)** Dasselbe via GET (`?command=&timeout=&key=`) |
 | GET  | `/:id/exec/:execId` | Bearer | Exec-Status und Output pollen |
 | GET  | `/:id/output` | Bearer | Aktuellen Output der Session lesen |
 | GET  | `/sessions` | Bearer | Aktive Sessions auflisten |
 | DELETE | `/:id` | Bearer | Session schließen |
-| GET  | `/:id/close` | Bearer | Session schließen (GET-Alternative) |
-| POST | `/targets` | Bearer | SSH-Target registrieren (JSON: name, host, port?, username, privateKey. port default 22) |
+| GET  | `/:id/close` | Bearer | Session schließen (GET-Alternative zu DELETE) |
+| POST | `/targets` | Bearer | SSH-Target registrieren (JSON-Body: name, host, port?, username, privateKey. port default 22) |
+| GET  | `/targets/create` | Bearer | **(v1.3.0)** Dasselbe via GET (`?name=&host=&port=&username=&privateKey=&key=`) |
 | GET  | `/targets` | Bearer | Alle Targets auflisten (ohne Credentials) |
 | GET  | `/targets/:name` | Bearer | Ein Target abfragen (ohne Credentials) |
 | DELETE | `/targets/:name` | Bearer | Target löschen |
-| POST | `/connect` | Bearer | Zu Target per Name verbinden |
-| GET  | `/connect` | Bearer | GET-Alternative mit `?target=vps1` |
+| GET  | `/targets/:name/delete` | Bearer | **(v1.3.0)** Target via GET löschen (Alternative zu DELETE) |
+| POST | `/connect` | Bearer | Zu Target per Name verbinden (JSON-Body: {target}) |
+| GET  | `/connect` | Bearer | GET-Alternative mit `?target=vps1&key=...` |
+
+> **Wichtig (v1.3.0):** Alle parametertragenden Endpoints akzeptieren
+> **POST (JSON-Body) UND GET (Query-Params)**. POST ist preferred für curl
+> (sauberer für große privateKey), GET ist nötig für DeepSeek-Open-Tool.
 
 Auth-Methoden: `Authorization: Bearer <KEY>` (preferred) oder
 `?key=<KEY>` (mit Rate-Limit 60/min pro IP).
@@ -240,14 +259,37 @@ und `your-secret-key` durch deinen Mind Key.
 
 ### Variante C: GET-only (für LLMs ohne POST, z.B. DeepSeek „open")
 
+Seit **v1.3.0** akzeptieren **alle parametertragenden Endpoints** GET mit
+Query-Params. Der gesamte Workflow lässt sich damit mit DeepSeeks Open-Tool
+durchführen – nur die Target-Registrierung sollte einmalig via curl erfolgen
+(privateKey ist zu groß für URLs).
+
 ```bash
+# 0. Einmalig: Target registrieren (curl, da privateKey zu groß für URL)
+curl -X POST -H "Authorization: Bearer your-secret-key" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"vps1","host":"vps1.schaefer.zone","username":"root","privateKey":"..."}' \
+  https://ssh.proxy.schaefer.zone/targets
+
+# 1. Session öffnen (GET)
 open "https://ssh.proxy.schaefer.zone/connect?target=vps1&key=your-secret-key"
-open "https://ssh.proxy.schaefer.zone/SESSION_ID/output?key=your-secret-key"
+
+# 2. Kommando ausführen (GET, seit v1.3.0)
+open "https://ssh.proxy.schaefer.zone/SESSION_ID/exec?command=hostname&key=your-secret-key"
+
+# 3. Ergebnis pollen (GET)
+open "https://ssh.proxy.schaefer.zone/SESSION_ID/exec/EXEC_ID?key=your-secret-key"
+
+# 4. Session schließen (GET)
 open "https://ssh.proxy.schaefer.zone/SESSION_ID/close?key=your-secret-key"
+
+# 5. Optional: Target löschen (GET, seit v1.3.0)
+open "https://ssh.proxy.schaefer.zone/targets/vps1/delete?key=your-secret-key"
 ```
 
-**Hinweis:** `/exec` benötigt POST (JSON-Body), daher für LLMs ohne POST-Fähigkeit
-nicht direkt aufrufbar. Workaround: curl im Host-System aufrufen lassen.
+**Wichtig:** `?key=` ist rate-limited (60/min pro IP). Für hohe Last Header-Auth
+verwenden. Für Target-Registrierung via GET gibt es `/targets/create?name=...&host=...&username=...&privateKey=...&key=...`
+(funktioniert, aber privateKey in URLs ist unsauber – curl/POST preferred).
 
 ---
 

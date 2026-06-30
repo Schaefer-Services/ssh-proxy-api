@@ -21,7 +21,7 @@ const LOCAL_API_KEY = process.env.SSH_PROXY_API_KEY || null;
 const SYNAPSE_AUTH_URL = process.env.SYNAPSE_AUTH_URL || 'https://synapse.schaefer.zone/memory/stats';
 const SYNAPSE_AUTH_TIMEOUT_MS = parseInt(process.env.SYNAPSE_AUTH_TIMEOUT_MS || '5000', 10);
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 
 // ============================================================================
 // App Setup
@@ -244,14 +244,21 @@ async function authMindKey(req, reply) {
 // ============================================================================
 
 // POST /new  (alias: POST /ssh/new)
+// GET /new   (alias: GET /ssh/new) — GET alternative for open-tool-only LLMs
 // Create new SSH session with explicit credentials (privateKey or password).
-// DEPRECATED in favour of /targets + /connect, but kept for backward compat.
+// Supports both JSON body (POST) and query params (GET).
 async function handleNew(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
-  const body = req.body || {};
-  const { host, port = 22, username, privateKey, password } = body;
+  // Read from body (POST) or query (GET) — unified parameter source
+  const source = req.body || {};
+  const q = req.query || {};
+  const host = source.host || q.host;
+  const port = source.port || q.port || 22;
+  const username = source.username || q.username;
+  const privateKey = source.privateKey || q.privateKey;
+  const password = source.password || q.password;
 
   if (!host || !username) {
     return reply.code(400).send({ error: 'missing_fields', required: ['host', 'username'] });
@@ -300,7 +307,9 @@ async function handleNew(req, reply) {
 }
 
 // POST /:id/exec  (alias: POST /ssh/:id/exec)
+// GET /:id/exec   (alias: GET /ssh/:id/exec) — GET alternative for open-tool-only LLMs
 // Start an async command. Returns immediately with exec_id.
+// Supports both JSON body (POST: {command, timeout?}) and query params (GET: ?command=...&timeout=...).
 async function handleExec(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
@@ -315,11 +324,13 @@ async function handleExec(req, reply) {
     });
   }
 
-  const body = req.body || {};
-  const { command } = body;
+  // Read from body (POST) or query (GET) — unified parameter source
+  const source = req.body || {};
+  const q = req.query || {};
+  const command = source.command || q.command;
   if (!command) return reply.code(400).send({ error: 'missing_command' });
 
-  const timeout = parseInt(body.timeout || '300', 10); // default 5min
+  const timeout = parseInt(source.timeout || q.timeout || '300', 10); // default 5min
   const execId = crypto.randomUUID();
 
   const execRecord = {
@@ -489,14 +500,23 @@ async function handleGetClose(req, reply) {
   return reply.send({ status: 'disconnected', session_id: id });
 }
 
-// POST /targets  (alias: POST /ssh/targets)
+// POST /targets       (alias: POST /ssh/targets)
+// GET  /targets/create (alias: GET /ssh/targets/create) — GET alternative for open-tool-only LLMs
 // Register a new SSH target (credentials stored locally).
+// Supports both JSON body (POST) and query params (GET /targets/create).
 async function handleTargetsCreate(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
-  const body = req.body || {};
-  const { name, host, port = 22, username, privateKey, password } = body;
+  // Read from body (POST) or query (GET) — unified parameter source
+  const source = req.body || {};
+  const q = req.query || {};
+  const name = source.name || q.name;
+  const host = source.host || q.host;
+  const port = source.port || q.port || 22;
+  const username = source.username || q.username;
+  const privateKey = source.privateKey || q.privateKey;
+  const password = source.password || q.password;
 
   if (!name || !host || !username) {
     return reply.code(400).send({ error: 'missing_fields', required: ['name', 'host', 'username'] });
@@ -556,7 +576,9 @@ async function handleTargetsGet(req, reply) {
   return reply.send(publicTargetView(req.params.name, t));
 }
 
-// DELETE /targets/:name  (alias: DELETE /ssh/targets/:name)
+// DELETE /targets/:name       (alias: DELETE /ssh/targets/:name)
+// GET    /targets/:name/delete (alias: GET /ssh/targets/:name/delete) — GET alternative for open-tool-only LLMs
+// Both methods share the same handler because :name comes from the URL path (works identically).
 async function handleTargetsDelete(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
@@ -625,27 +647,19 @@ async function connectToTarget(target, reply) {
 }
 
 // POST /connect  (alias: POST /ssh/connect)
+// GET  /connect  (alias: GET /ssh/connect) — GET alternative for open-tool-only LLMs
+// Connect to a pre-registered target by name.
+// Supports both JSON body (POST: {target:"vps1"}) and query params (GET: ?target=vps1).
 async function handleConnect(req, reply) {
   const ok = await authMindKey(req, reply);
   if (!ok) return;
 
-  const body = req.body || {};
-  const { target } = body;
+  // Read from body (POST) or query (GET) — unified parameter source
+  const source = req.body || {};
+  const q = req.query || {};
+  const target = source.target || q.target;
   if (!target) {
-    return reply.code(400).send({ error: 'missing_target', message: 'Provide target name' });
-  }
-  return connectToTarget(target, reply);
-}
-
-// GET /connect  (alias: GET /ssh/connect)
-// GET alternative for LLMs without POST capability. Query: ?target=vps1
-async function handleConnectGet(req, reply) {
-  const ok = await authMindKey(req, reply);
-  if (!ok) return;
-
-  const target = req.query?.target;
-  if (!target) {
-    return reply.code(400).send({ error: 'missing_target', message: 'Use ?target=vps1 (required)' });
+    return reply.code(400).send({ error: 'missing_target', message: 'Provide target name (POST body {"target":"vps1"} or GET ?target=vps1)' });
   }
   return connectToTarget(target, reply);
 }
@@ -711,17 +725,21 @@ const SSH_ENDPOINTS = {
     { method: 'GET', path: '/help', description: 'Full API documentation (no auth, HTML/JSON/Text)', open_tool: true },
     { method: 'GET', path: '/endpoints', description: 'This machine-readable list (no auth)', open_tool: true },
     { method: 'POST', path: '/new', description: 'Create SSH session (JSON body: host, port?, username, privateKey/password). port defaults to 22.', open_tool: false },
+    { method: 'GET', path: '/new', description: 'Create SSH session via GET (?host=...&port=...&username=...&privateKey=...&key=...). port defaults to 22.', open_tool: true },
     { method: 'POST', path: '/:id/exec', description: 'Execute command async (JSON body: command, timeout?)', open_tool: false },
+    { method: 'GET', path: '/:id/exec', description: 'Execute command via GET (?command=...&timeout=...&key=...)', open_tool: true },
     { method: 'GET', path: '/:id/exec/:execId', description: 'Poll exec status and output', open_tool: true },
     { method: 'GET', path: '/:id/output', description: 'Get current session output buffer', open_tool: true },
     { method: 'GET', path: '/sessions', description: 'List active sessions', open_tool: true },
     { method: 'DELETE', path: '/:id', description: 'Close SSH session', open_tool: false },
     { method: 'GET', path: '/:id/close', description: 'Close session via GET (alternative to DELETE)', open_tool: true },
     { method: 'POST', path: '/targets', description: 'Register SSH target (JSON body: name, host, port?, username, privateKey/password). port defaults to 22.', open_tool: false },
+    { method: 'GET', path: '/targets/create', description: 'Register target via GET (?name=...&host=...&port=...&username=...&privateKey=...&key=...). port defaults to 22.', open_tool: true },
     { method: 'GET', path: '/targets', description: 'List all targets (without credentials)', open_tool: true },
     { method: 'GET', path: '/targets/:name', description: 'Get one target (without credentials)', open_tool: true },
     { method: 'DELETE', path: '/targets/:name', description: 'Delete a target', open_tool: false },
-    { method: 'POST', path: '/connect', description: 'Connect by target name (no privateKey in request)', open_tool: false },
+    { method: 'GET', path: '/targets/:name/delete', description: 'Delete target via GET (?key=...) — alternative to DELETE for open-tool LLMs', open_tool: true },
+    { method: 'POST', path: '/connect', description: 'Connect by target name (JSON body: {target})', open_tool: false },
     { method: 'GET', path: '/connect', description: 'GET alternative for /connect (?target=vps1)', open_tool: true },
     { method: 'GET', path: '/', description: 'HTML landing page (no auth)', open_tool: true },
   ],
@@ -791,12 +809,17 @@ If you get a 404, call <code>GET /endpoints</code> for a machine-readable list o
 
 <div class="warn" style="margin-top:16px">
 <strong>🔧 If your tool can only open URLs (no custom headers, no POST):</strong>
-<p>Add <code>?key=YOUR_KEY</code> to ANY URL for auth. Use these exact paths:</p>
+<p>Add <code>?key=YOUR_KEY</code> to ANY URL for auth. All parameter-bearing endpoints accept GET with query params:</p>
 <pre><code>open https://ssh.proxy.schaefer.zone/sessions?key=YOUR_KEY
 open https://ssh.proxy.schaefer.zone/SESSION_ID/output?key=YOUR_KEY
 open https://ssh.proxy.schaefer.zone/SESSION_ID/close?key=YOUR_KEY
+open https://ssh.proxy.schaefer.zone/connect?target=vps1&key=YOUR_KEY
+open https://ssh.proxy.schaefer.zone/SESSION_ID/exec?command=hostname&key=YOUR_KEY
+open https://ssh.proxy.schaefer.zone/new?host=vps1.schaefer.zone&port=22&username=root&privateKey=...&key=YOUR_KEY
+open https://ssh.proxy.schaefer.zone/targets/create?name=vps1&host=...&username=root&privateKey=...&key=YOUR_KEY
+open https://ssh.proxy.schaefer.zone/targets/vps1/delete?key=YOUR_KEY
 open https://ssh.proxy.schaefer.zone/endpoints</code></pre>
-<p class="muted">Note: <code>POST /new</code>, <code>POST /:id/exec</code>, <code>POST /targets</code>, <code>POST /connect</code> require a JSON body — use curl/fetch for those.</p>
+<p class="muted">Note: For <code>/targets</code> registration, <code>POST</code> with JSON body is cleaner (large privateKey). Use GET <code>/targets/create</code> only when POST is unavailable.</p>
 </div>
 
 <h2>All Valid Endpoints</h2>
@@ -805,21 +828,26 @@ open https://ssh.proxy.schaefer.zone/endpoints</code></pre>
   <tr><td><span class="method GET">GET</span></td><td><code>/health</code></td><td>— (no auth)</td><td>Health check (Docker)</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/endpoints</code></td><td>— (no auth)</td><td>Machine-readable endpoint list</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/help</code></td><td>— (no auth)</td><td>Full API documentation</td></tr>
-  <tr><td><span class="method POST">POST</span></td><td><code>/targets</code></td><td>— (needs JSON body)</td><td>Register SSH target</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/targets</code></td><td>— (needs JSON body)</td><td>Register SSH target (name, host, port?, username, privateKey)</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/targets/create</code></td><td><code>/targets/create?name=vps1&host=...&port=22&username=root&privateKey=...&key=...</code></td><td>Register target via GET (port defaults to 22)</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/targets</code></td><td><code>/targets?key=...</code></td><td>List targets (no keys!)</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/targets/:name</code></td><td><code>/targets/vps1?key=...</code></td><td>Get one target</td></tr>
   <tr><td><span class="method DELETE">DELETE</span></td><td><code>/targets/:name</code></td><td>—</td><td>Delete target</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/targets/:name/delete</code></td><td><code>/targets/vps1/delete?key=...</code></td><td>Delete target via GET (open-tool OK)</td></tr>
   <tr><td><span class="method POST">POST</span></td><td><code>/connect</code></td><td>— (needs JSON body)</td><td>Connect by target name</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/connect</code></td><td><code>/connect?target=vps1&key=...</code></td><td>GET alternative for /connect</td></tr>
-  <tr><td><span class="method POST">POST</span></td><td><code>/new</code></td><td>— (needs JSON body)</td><td>Create session with privateKey</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/new</code></td><td>— (needs JSON body)</td><td>Create session (host, port?, username, privateKey/password)</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/new</code></td><td><code>/new?host=...&port=22&username=root&privateKey=...&key=...</code></td><td>Create session via GET (port defaults to 22)</td></tr>
   <tr><td><span class="method POST">POST</span></td><td><code>/:id/exec</code></td><td>— (needs JSON body)</td><td>Execute command</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/exec</code></td><td><code>/:id/exec?command=ls&key=...</code></td><td>Execute command via GET</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/:id/exec/:execId</code></td><td><code>/:id/exec/:execId?key=...</code></td><td>Poll exec result</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/:id/output</code></td><td><code>/:id/output?key=...</code></td><td>Get session output</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/sessions</code></td><td><code>/sessions?key=...</code></td><td>List active sessions</td></tr>
   <tr><td><span class="method DELETE">DELETE</span></td><td><code>/:id</code></td><td>—</td><td>Close session</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/:id/close</code></td><td><code>/:id/close?key=...</code></td><td>Close session via GET</td></tr>
 </table>
-<p class="muted">All paths also work with <code>/ssh/</code> prefix (e.g. <code>/ssh/targets</code>) for backward compatibility with the Synapse gateway.</p>
+<p class="muted">All paths also work with <code>/ssh/</code> prefix (e.g. <code>/ssh/targets</code>) for backward compatibility with the Synapse gateway.<br>
+<strong>Every endpoint supports both POST (JSON body) and GET (query params).</strong> Use POST with curl, use GET with DeepSeek's open tool.</p>
 
 <h2>Authentication</h2>
 <p>Every request (except <code>/health</code>, <code>/endpoints</code>, <code>/help</code>, <code>/</code>) requires auth:</p>
@@ -902,7 +930,7 @@ async function handleHelp(req, reply) {
       'session_busy': 'A command is already running on this session. Poll GET /:id/exec/:execId for results, or open a new session.',
     },
     typical_workflow: [
-      'STANDALONE MODE (recommended):',
+      'STANDALONE MODE with curl (recommended):',
       '1. Set SSH_PROXY_API_KEY env var on the server',
       '2. POST /targets {name, host, username, privateKey} → register target (one-time)',
       '3. POST /connect {target:"vps1"} → get session_id',
@@ -910,11 +938,17 @@ async function handleHelp(req, reply) {
       '5. GET /SESSION_ID/exec/EXEC_ID → poll results',
       '6. DELETE /SESSION_ID → cleanup',
       '',
-      'OPEN-TOOL WORKFLOW (DeepSeek etc., no POST capability):',
-      '1. POST /targets with curl/fetch (needs JSON body, cannot use open tool)',
-      '2. GET /connect?target=vps1&key=KEY → get session_id',
-      '3. (Cannot exec — needs POST. Use a tool with POST capability for exec.)',
+      'OPEN-TOOL WORKFLOW (DeepSeek etc., GET-only):',
+      '0. Register target once with curl (POST /targets needs JSON body)',
+      '1. GET /connect?target=vps1&key=KEY → get session_id',
+      '2. GET /SESSION_ID/exec?command=hostname&key=KEY → start command, get exec_id',
+      '3. GET /SESSION_ID/exec/EXEC_ID?key=KEY → poll results',
       '4. GET /SESSION_ID/close?key=KEY → cleanup',
+      '5. GET /targets/vps1/delete?key=KEY → delete target if no longer needed',
+      '',
+      'NOTE: All parameter-bearing endpoints accept BOTH POST (JSON body) and GET (query params).',
+      'POST is preferred for curl/programmatic use (cleaner for large privateKey).',
+      'GET is required for tools that can only open URLs (DeepSeek open tool).',
     ],
   };
 
@@ -1047,21 +1081,26 @@ curl "https://ssh.proxy.schaefer.zone/SESSION_ID/close?key=$SSH_PROXY_API_KEY"</
   <tr><td><span class="method GET">GET</span></td><td><code>/health</code></td><td>none</td><td>Liveness check (Docker)</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/endpoints</code></td><td>none</td><td>Machine-readable endpoint list</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/help</code></td><td>none</td><td>This page (HTML/Text/JSON)</td></tr>
-  <tr><td><span class="method POST">POST</span></td><td><code>/targets</code></td><td>Bearer</td><td>Register SSH target</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/targets</code></td><td>Bearer</td><td>Register SSH target (name, host, port?, username, privateKey)</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/targets/create</code></td><td>Bearer</td><td>Register target via GET (?name=&host=&port=&username=&privateKey=)</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/targets</code></td><td>Bearer</td><td>List targets (no keys!)</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/targets/:name</code></td><td>Bearer</td><td>Get one target</td></tr>
   <tr><td><span class="method DELETE">DELETE</span></td><td><code>/targets/:name</code></td><td>Bearer</td><td>Delete target</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/targets/:name/delete</code></td><td>Bearer</td><td>Delete target via GET (open-tool OK)</td></tr>
   <tr><td><span class="method POST">POST</span></td><td><code>/connect</code></td><td>Bearer</td><td>Connect by target name</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/connect</code></td><td>Bearer</td><td>GET alternative (?target=)</td></tr>
-  <tr><td><span class="method POST">POST</span></td><td><code>/new</code></td><td>Bearer</td><td>Create session (legacy)</td></tr>
-  <tr><td><span class="method POST">POST</span></td><td><code>/:id/exec</code></td><td>Bearer</td><td>Execute command</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/new</code></td><td>Bearer</td><td>Create session (host, port?, username, privateKey/password)</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/new</code></td><td>Bearer</td><td>Create session via GET (?host=&port=&username=&privateKey=)</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/:id/exec</code></td><td>Bearer</td><td>Execute command (body: {command, timeout?})</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/exec</code></td><td>Bearer</td><td>Execute command via GET (?command=&timeout=)</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/:id/exec/:execId</code></td><td>Bearer</td><td>Poll exec result</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/:id/output</code></td><td>Bearer</td><td>Get session output</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/sessions</code></td><td>Bearer</td><td>List active sessions</td></tr>
   <tr><td><span class="method DELETE">DELETE</span></td><td><code>/:id</code></td><td>Bearer</td><td>Close session</td></tr>
-  <tr><td><span class="method GET">GET</span></td><td><code>/:id/close</code></td><td>Bearer</td><td>Close via GET</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/close</code></td><td>Bearer</td><td>Close via GET (open-tool OK)</td></tr>
 </table>
-<p class="muted">All paths also work with <code>/ssh/</code> prefix for backward compat with Synapse gateway.</p>
+<p class="muted">All paths also work with <code>/ssh/</code> prefix for backward compat with Synapse gateway.<br>
+<strong>Every parameter-bearing endpoint supports both POST (JSON body) and GET (query params).</strong> Use POST with curl, use GET with DeepSeek's open tool.</p>
 
 <h2>Authentication</h2>
 <p>Two accepted key types:</p>
@@ -1114,18 +1153,22 @@ function registerRoutes(prefix = '') {
 
   // Authenticated routes
   app.post(`${p}/new`, handleNew);
+  app.get(`${p}/new`, handleNew); // GET alternative for open-tool-only LLMs
   app.post(`${p}/:id/exec`, handleExec);
+  app.get(`${p}/:id/exec`, handleExec); // GET alternative (?command=...)
   app.get(`${p}/:id/exec/:execId`, handleExecPoll);
   app.get(`${p}/:id/output`, handleOutput);
   app.get(`${p}/sessions`, handleSessions);
   app.delete(`${p}/:id`, handleClose);
   app.get(`${p}/:id/close`, handleGetClose);
   app.post(`${p}/targets`, handleTargetsCreate);
+  app.get(`${p}/targets/create`, handleTargetsCreate); // GET alternative (?name=...&host=...)
   app.get(`${p}/targets`, handleTargetsList);
   app.get(`${p}/targets/:name`, handleTargetsGet);
   app.delete(`${p}/targets/:name`, handleTargetsDelete);
+  app.get(`${p}/targets/:name/delete`, handleTargetsDelete); // GET alternative (?key=...)
   app.post(`${p}/connect`, handleConnect);
-  app.get(`${p}/connect`, handleConnectGet);
+  app.get(`${p}/connect`, handleConnect); // GET alternative (?target=...)
 }
 
 // Standalone routes (no prefix — preferred for direct access)
