@@ -21,7 +21,7 @@ const LOCAL_API_KEY = process.env.SSH_PROXY_API_KEY || null;
 const SYNAPSE_AUTH_URL = process.env.SYNAPSE_AUTH_URL || 'https://synapse.schaefer.zone/memory/stats';
 const SYNAPSE_AUTH_TIMEOUT_MS = parseInt(process.env.SYNAPSE_AUTH_TIMEOUT_MS || '5000', 10);
 
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 
 // ============================================================================
 // App Setup
@@ -54,7 +54,15 @@ const execs = new Map();
 //   - Exec output: truncated to 1MB to prevent memory bloat
 const EXEC_COMPLETED_TTL_MS = 10 * 60 * 1000;   // 10 min after completion
 const EXEC_STUCK_TIMEOUT_MS = 15 * 60 * 1000;    // 15 min max for stuck execs
-const EXEC_OUTPUT_MAX_BYTES = 1024 * 1024;       // 1MB max output per exec
+// Output limit: 50MB default — generous enough for `cat log.txt` on most
+// log files, but prevents OOM from runaway commands (yes, /dev/urandom, etc).
+// Configurable per-request via ?max_output= or POST body {max_output: N}.
+// When the limit is hit, the output is NOT modified — a `truncated: true`
+// flag is set on the exec record and returned in the poll response, so the
+// caller knows the output was cut short without any injected text corrupting
+// the actual command output.
+const EXEC_OUTPUT_DEFAULT_MAX_BYTES = 50 * 1024 * 1024;  // 50MB
+const EXEC_OUTPUT_ABSOLUTE_MAX_BYTES = 200 * 1024 * 1024; // 200MB hard cap
 
 // Cleanup old/stuck exec results — runs every 120s
 setInterval(() => {
@@ -380,6 +388,15 @@ async function handleExec(req, reply) {
   if (!command) return reply.code(400).send({ error: 'missing_command' });
 
   const timeout = parseInt(source.timeout || q.timeout || '300', 10); // default 5min
+  // Output limit: configurable per-request. Default 50MB, hard cap 200MB.
+  // Allows `cat large_log.txt` to work, but prevents OOM from runaway commands.
+  let maxOutputBytes = EXEC_OUTPUT_DEFAULT_MAX_BYTES;
+  if (source.max_output || q.max_output) {
+    const requested = parseInt(source.max_output || q.max_output, 10);
+    if (!Number.isNaN(requested) && requested > 0) {
+      maxOutputBytes = Math.min(requested, EXEC_OUTPUT_ABSOLUTE_MAX_BYTES);
+    }
+  }
   const execId = crypto.randomUUID();
 
   const execRecord = {
@@ -387,6 +404,9 @@ async function handleExec(req, reply) {
     session_id: id,
     command,
     output: '',
+    outputBytes: 0,       // total bytes received (may exceed maxOutputBytes)
+    truncated: false,     // set to true when output exceeds maxOutputBytes
+    maxOutputBytes,       // stored for the poll response
     status: 'running',
     exitCode: null,
     startedAt: Date.now(),
@@ -419,30 +439,40 @@ async function handleExec(req, reply) {
       return;
     }
 
-    stream.on('data', (data) => {
+    // Output handler: append to execRecord.output until maxOutputBytes is
+    // reached. After that, stop appending but keep counting bytes
+    // (outputBytes tracks the TRUE total). The `truncated` flag is set
+    // so the poll response can indicate it — WITHOUT injecting any text
+    // into the output itself (which would corrupt structured output like
+    // JSON, CSV, or log lines).
+    const appendOutput = (data) => {
       const text = data.toString();
-      // Only append to execRecord.output (NOT sess.output — would interleave
-      // with parallel execs). Truncate at EXEC_OUTPUT_MAX_BYTES to prevent
-      // memory bloat from commands with huge output.
-      if (execRecord.output.length < EXEC_OUTPUT_MAX_BYTES) {
-        execRecord.output += text;
-      } else if (execRecord.output.length === EXEC_OUTPUT_MAX_BYTES) {
-        execRecord.output += '\n... [output truncated at 1MB] ...';
+      execRecord.outputBytes += Buffer.byteLength(data);
+      if (execRecord.output.length < maxOutputBytes) {
+        // Still within the limit — append the full chunk (or partial if
+        // this chunk would push us over)
+        const remaining = maxOutputBytes - execRecord.output.length;
+        if (text.length <= remaining) {
+          execRecord.output += text;
+        } else {
+          execRecord.output += text.slice(0, remaining);
+          execRecord.truncated = true;
+        }
+      } else {
+        // Already at limit — just mark as truncated
+        execRecord.truncated = true;
       }
-    });
-    stream.stderr.on('data', (data) => {
-      const text = data.toString();
-      if (execRecord.output.length < EXEC_OUTPUT_MAX_BYTES) {
-        execRecord.output += text;
-      }
-    });
+    };
+
+    stream.on('data', appendOutput);
+    stream.stderr.on('data', appendOutput);
     stream.on('close', (code) => {
       clearTimeout(timer);
       execRecord.status = 'completed';
       execRecord.exitCode = code;
       execRecord.completedAt = Date.now();
       if (sess.activeExecs > 0) sess.activeExecs--;
-      app.log.info({ execId, sessionId: id, exitCode: code }, 'exec completed');
+      app.log.info({ execId, sessionId: id, exitCode: code, outputBytes: execRecord.outputBytes, truncated: execRecord.truncated }, 'exec completed');
     });
   });
 
@@ -475,6 +505,9 @@ async function handleExecPoll(req, reply) {
     status: exec.status,           // running | completed | failed
     command: exec.command,
     output: exec.output,
+    output_bytes: exec.outputBytes || Buffer.byteLength(exec.output),  // true total bytes received
+    output_max_bytes: exec.maxOutputBytes || EXEC_OUTPUT_DEFAULT_MAX_BYTES,
+    truncated: !!exec.truncated,   // true if output was cut short (see output_bytes vs output_max_bytes)
     exit_code: exec.exitCode,
     timed_out: exec.timedOut,
     started_at: exec.startedAt,
