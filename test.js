@@ -106,7 +106,8 @@ describe('Health & Discovery (no auth)', () => {
     assert.equal(r.status, 200);
     assert.equal(r.body.status, 'ok');
     assert.equal(typeof r.body.active_sessions, 'number');
-    assert.equal(typeof r.body.active_execs, 'number');
+    assert.equal(typeof r.body.total_execs, 'number');
+    assert.equal(typeof r.body.running_execs, 'number');
     assert.equal(r.body.standalone_mode, true);
     assert.equal(r.body.version, VERSION);
   });
@@ -420,7 +421,7 @@ describe('Connect / Exec / Close lifecycle (negative tests)', () => {
       output: '',
       lastActivity: Date.now(),
       created: Date.now(),
-      busy: false,
+      activeExecs: 0,
     });
     try {
       const r = await req('POST', `/${fakeId}/exec`, {
@@ -486,7 +487,7 @@ describe('Connect / Exec / Close lifecycle (with mock session)', () => {
       output: '',
       lastActivity: Date.now(),
       created: Date.now(),
-      busy: false,
+      activeExecs: 0,
       target: 'mock',
     });
 
@@ -501,7 +502,7 @@ describe('Connect / Exec / Close lifecycle (with mock session)', () => {
       const rOut = await req('GET', `/${sessionId}/output`, { key: TEST_API_KEY });
       assert.equal(rOut.status, 200);
       assert.equal(rOut.body.session_id, sessionId);
-      assert.equal(rOut.body.busy, false);
+      assert.equal(rOut.body.active_execs, 0);
 
       // GET /:id/close closes the session
       const rClose = await req('GET', `/${sessionId}/close?key=` + TEST_API_KEY);
@@ -526,7 +527,7 @@ describe('Connect / Exec / Close lifecycle (with mock session)', () => {
       output: '',
       lastActivity: Date.now(),
       created: Date.now(),
-      busy: false,
+      activeExecs: 0,
     });
     try {
       const r = await req('DELETE', `/${sessionId}`, { key: TEST_API_KEY });

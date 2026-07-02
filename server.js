@@ -21,7 +21,7 @@ const LOCAL_API_KEY = process.env.SSH_PROXY_API_KEY || null;
 const SYNAPSE_AUTH_URL = process.env.SYNAPSE_AUTH_URL || 'https://synapse.schaefer.zone/memory/stats';
 const SYNAPSE_AUTH_TIMEOUT_MS = parseInt(process.env.SYNAPSE_AUTH_TIMEOUT_MS || '5000', 10);
 
-const VERSION = '1.3.1';
+const VERSION = '1.4.0';
 
 // ============================================================================
 // App Setup
@@ -35,30 +35,73 @@ app.register(formbody);
 // State
 // ============================================================================
 
-// Session store: session_id → { client, output, lastActivity, created, busy, target? }
+// Session store: session_id → { client, output, lastActivity, created, activeExecs, target? }
 const sessions = new Map();
 
 // Exec store: exec_id → { session_id, command, output, status, exitCode, startedAt, completedAt, timedOut }
 const execs = new Map();
 
-// Cleanup old exec results (keep last 1h)
+// STABILITY: Exec cleanup with reasonable limits.
+// SSH sessions support MULTIPLE concurrent execs (each via a separate SSH
+// channel). The old `sess.busy` flag was an artificial limitation that
+// blocked parallel execs — forcing users to create separate SSH sessions
+// for each concurrent command. This caused "session_busy" 409 errors and
+// excessive SSH connection overhead under load.
+//
+// Cleanup strategy:
+//   - Completed execs: kept for 10 min (clients can poll results)
+//   - Stuck/hung execs (no 'close' event): cleaned after 15 min
+//   - Exec output: truncated to 1MB to prevent memory bloat
+const EXEC_COMPLETED_TTL_MS = 10 * 60 * 1000;   // 10 min after completion
+const EXEC_STUCK_TIMEOUT_MS = 15 * 60 * 1000;    // 15 min max for stuck execs
+const EXEC_OUTPUT_MAX_BYTES = 1024 * 1024;       // 1MB max output per exec
+
+// Cleanup old/stuck exec results — runs every 120s
 setInterval(() => {
   const now = Date.now();
+  let removed = 0;
   for (const [execId, exec] of execs) {
-    if (exec.completedAt && now - exec.completedAt > 3600_000) {
+    // 1. Completed execs: remove after EXEC_COMPLETED_TTL_MS
+    if (exec.completedAt && now - exec.completedAt > EXEC_COMPLETED_TTL_MS) {
       execs.delete(execId);
+      removed++;
+      continue;
+    }
+    // 2. Stuck/hung execs (no completedAt): remove after EXEC_STUCK_TIMEOUT_MS
+    if (!exec.completedAt && now - exec.startedAt > EXEC_STUCK_TIMEOUT_MS) {
+      exec.status = 'timeout';
+      exec.exitCode = -1;
+      exec.timedOut = true;
+      exec.completedAt = now;
+      exec.output = exec.output || '(no output — exec was stuck and cleaned up)';
+      // Decrement the session's active exec count
+      const sess = sessions.get(exec.session_id);
+      if (sess && sess.activeExecs > 0) sess.activeExecs--;
+      execs.delete(execId);
+      removed++;
+      app.log.warn({ execId, sessionId: exec.session_id, ageMs: now - exec.startedAt }, 'cleaned up stuck exec');
     }
   }
-}, 300_000);
+  if (removed > 0) {
+    app.log.info({ removed, remaining: execs.size }, 'exec cleanup: removed stale execs');
+  }
+}, 120_000);
 
-// Cleanup idle sessions (30 min)
+// Cleanup idle sessions (30 min) — also cleans up their execs
 setInterval(() => {
   const now = Date.now();
   for (const [id, sess] of sessions) {
     if (now - sess.lastActivity > 30 * 60 * 1000) {
+      let execsRemoved = 0;
+      for (const [execId, exec] of execs) {
+        if (exec.session_id === id) {
+          execs.delete(execId);
+          execsRemoved++;
+        }
+      }
       try { sess.client.end(); } catch {}
       sessions.delete(id);
-      app.log.info({ sessionId: id }, 'cleaned up idle session');
+      app.log.info({ sessionId: id, execsRemoved }, 'cleaned up idle session + its execs');
     }
   }
 }, 60_000);
@@ -291,7 +334,7 @@ async function handleNew(req, reply) {
       output: '',
       lastActivity: Date.now(),
       created: Date.now(),
-      busy: false,
+      activeExecs: 0,
     });
 
     app.log.info({ sessionId, host, username }, 'SSH session created');
@@ -317,12 +360,18 @@ async function handleExec(req, reply) {
   const { id } = req.params;
   const sess = sessions.get(id);
   if (!sess) return reply.code(404).send({ error: 'session_not_found' });
-  if (sess.busy) {
-    return reply.code(409).send({
-      error: 'session_busy',
-      message: 'A command is already running. Poll GET /' + id + '/exec/<exec_id> for results.',
-    });
-  }
+
+  // PARALLEL EXEC SUPPORT (2026-07-02):
+  // SSH sessions support multiple concurrent execs via separate channels.
+  // The old `sess.busy` flag blocked parallel execs with a 409 "session_busy"
+  // error, forcing users to create separate SSH sessions for each concurrent
+  // command. This caused massive overhead under load (25+ execs = 25+ SSH
+  // connections) and made the proxy appear "overloaded".
+  //
+  // Now: no busy check. Multiple execs can run in parallel on the same session.
+  // Each exec gets its own output buffer (execRecord.output) — no interleaving.
+  // The session's `sess.output` (for GET /:id/output) is no longer written to
+  // by individual execs; use GET /:id/exec/:execId for per-exec output instead.
 
   // Read from body (POST) or query (GET) — unified parameter source
   const source = req.body || {};
@@ -346,8 +395,8 @@ async function handleExec(req, reply) {
   };
   execs.set(execId, execRecord);
 
-  sess.busy = true;
-  sess.output = '';
+  // Track active execs per session (for monitoring, NOT for blocking)
+  sess.activeExecs = (sess.activeExecs || 0) + 1;
   sess.lastActivity = Date.now();
 
   const timer = setTimeout(() => {
@@ -355,8 +404,7 @@ async function handleExec(req, reply) {
     execRecord.exitCode = -1;
     execRecord.timedOut = true;
     execRecord.completedAt = Date.now();
-    execRecord.output = sess.output;
-    sess.busy = false;
+    if (sess.activeExecs > 0) sess.activeExecs--;
     app.log.info({ execId, sessionId: id }, 'exec timed out');
   }, timeout * 1000);
 
@@ -366,28 +414,34 @@ async function handleExec(req, reply) {
       execRecord.status = 'failed';
       execRecord.output = err.message;
       execRecord.completedAt = Date.now();
-      sess.busy = false;
+      if (sess.activeExecs > 0) sess.activeExecs--;
       app.log.error({ execId, err: err.message }, 'exec failed');
       return;
     }
 
     stream.on('data', (data) => {
       const text = data.toString();
-      sess.output += text;
-      execRecord.output += text;
+      // Only append to execRecord.output (NOT sess.output — would interleave
+      // with parallel execs). Truncate at EXEC_OUTPUT_MAX_BYTES to prevent
+      // memory bloat from commands with huge output.
+      if (execRecord.output.length < EXEC_OUTPUT_MAX_BYTES) {
+        execRecord.output += text;
+      } else if (execRecord.output.length === EXEC_OUTPUT_MAX_BYTES) {
+        execRecord.output += '\n... [output truncated at 1MB] ...';
+      }
     });
     stream.stderr.on('data', (data) => {
       const text = data.toString();
-      sess.output += text;
-      execRecord.output += text;
+      if (execRecord.output.length < EXEC_OUTPUT_MAX_BYTES) {
+        execRecord.output += text;
+      }
     });
     stream.on('close', (code) => {
       clearTimeout(timer);
       execRecord.status = 'completed';
       execRecord.exitCode = code;
       execRecord.completedAt = Date.now();
-      execRecord.output = sess.output;
-      sess.busy = false;
+      if (sess.activeExecs > 0) sess.activeExecs--;
       app.log.info({ execId, sessionId: id, exitCode: code }, 'exec completed');
     });
   });
@@ -442,7 +496,7 @@ async function handleOutput(req, reply) {
   return reply.send({
     session_id: id,
     output: sess.output,
-    busy: sess.busy,
+    active_execs: sess.activeExecs || 0,
   });
 }
 
@@ -456,7 +510,7 @@ async function handleSessions(req, reply) {
   for (const [id, sess] of sessions) {
     list.push({
       session_id: id,
-      busy: sess.busy,
+      active_execs: sess.activeExecs || 0,
       created: sess.created,
       last_activity: sess.lastActivity,
       output_length: sess.output.length,
@@ -629,7 +683,7 @@ async function connectToTarget(target, reply) {
       output: '',
       lastActivity: Date.now(),
       created: Date.now(),
-      busy: false,
+      activeExecs: 0,
       target,
     });
 
@@ -666,10 +720,19 @@ async function handleConnect(req, reply) {
 
 // GET /health  (no auth — for Docker healthcheck)
 async function handleHealth(_req, reply) {
+  // Count running vs completed execs for better monitoring
+  let runningExecs = 0;
+  let completedExecs = 0;
+  for (const exec of execs.values()) {
+    if (exec.status === 'running') runningExecs++;
+    else completedExecs++;
+  }
   return reply.send({
     status: 'ok',
     active_sessions: sessions.size,
-    active_execs: execs.size,
+    total_execs: execs.size,
+    running_execs: runningExecs,
+    completed_execs: completedExecs,
     targets: Object.keys(getTargets()).length,
     standalone_mode: !!LOCAL_API_KEY,
     version: VERSION,
@@ -927,7 +990,7 @@ async function handleHelp(req, reply) {
       'invalid_mind_key': 'Key is neither the configured local API key nor a valid Mind Key.',
       'auth_unavailable': 'Synapse is unreachable AND SSH_PROXY_API_KEY is not set. Set the env var to enable standalone mode.',
       'target_not_found': 'No target registered with that name. Register via POST /targets.',
-      'session_busy': 'A command is already running on this session. Poll GET /:id/exec/:execId for results, or open a new session.',
+      'session_busy': '(removed in v1.4.0) — Sessions now support parallel execs. This error should no longer occur.',
     },
     typical_workflow: [
       'STANDALONE MODE with curl (recommended):',
