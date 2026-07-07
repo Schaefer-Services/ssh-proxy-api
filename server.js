@@ -21,7 +21,17 @@ const LOCAL_API_KEY = process.env.SSH_PROXY_API_KEY || null;
 const SYNAPSE_AUTH_URL = process.env.SYNAPSE_AUTH_URL || 'https://synapse.schaefer.zone/memory/stats';
 const SYNAPSE_AUTH_TIMEOUT_MS = parseInt(process.env.SYNAPSE_AUTH_TIMEOUT_MS || '5000', 10);
 
-const VERSION = '1.4.1';
+// Session idle timeout — how long an SSH session stays alive without any
+// activity (exec calls, output polling, etc). Default 4 hours (14400000 ms)
+// is tuned for interactive work sessions; the previous 30 min default was
+// too aggressive and sessions dropped mid-task. Override with
+// SESSION_IDLE_TIMEOUT_MS env var (in milliseconds).
+const SESSION_IDLE_TIMEOUT_MS = parseInt(
+  process.env.SESSION_IDLE_TIMEOUT_MS || String(4 * 60 * 60 * 1000),
+  10
+);
+
+const VERSION = '1.4.2';
 
 // ============================================================================
 // App Setup
@@ -95,11 +105,12 @@ setInterval(() => {
   }
 }, 120_000);
 
-// Cleanup idle sessions (30 min) — also cleans up their execs
+// Cleanup idle sessions — also cleans up their execs. Default 4h idle
+// timeout is configurable via SESSION_IDLE_TIMEOUT_MS env var.
 setInterval(() => {
   const now = Date.now();
   for (const [id, sess] of sessions) {
-    if (now - sess.lastActivity > 30 * 60 * 1000) {
+    if (now - sess.lastActivity > SESSION_IDLE_TIMEOUT_MS) {
       let execsRemoved = 0;
       for (const [execId, exec] of execs) {
         if (exec.session_id === id) {
@@ -974,7 +985,7 @@ open https://ssh.proxy.schaefer.zone/endpoints</code></pre>
 <strong>💡 Tips:</strong>
 <ul>
   <li>Reuse the same session for multiple commands. Don't create a new session per command.</li>
-  <li>Sessions auto-close after 30 min idle.</li>
+  <li>Sessions auto-close after 4h idle (configurable via SESSION_IDLE_TIMEOUT_MS).</li>
   <li><code>?key=</code> works on ALL endpoints — even the existing GET ones.</li>
   <li>Prefer <code>/targets</code> + <code>/connect</code> over <code>/new</code> — no privateKey in every request.</li>
 </ul>
@@ -1008,7 +1019,7 @@ async function handleHelp(req, reply) {
     },
     important_notes: [
       'privateKey must be RAW PEM STRING with real newlines (NOT base64-encoded, NOT \\\\n-escaped)',
-      'Sessions auto-close after 30 min idle',
+      `Sessions auto-close after ${Math.round(SESSION_IDLE_TIMEOUT_MS / 60000)} min idle`,
       'Exec results are kept for 1 hour, then garbage-collected',
       'Both /X and /ssh/X paths work — /X is preferred for standalone mode',
       'All routes (except /health, /endpoints, /help, /) require Authorization header or ?key=',
@@ -1019,7 +1030,7 @@ async function handleHelp(req, reply) {
     common_errors: {
       'Cannot parse privateKey: Unsupported key format': 'You sent privateKey as base64. Send it as RAW PEM string.',
       'All configured authentication methods failed': 'Your privateKey is malformed or wrong. Make sure newlines are real (\\\\n in JSON, not double-escaped).',
-      'session_not_found': 'Session ID is wrong or session already closed (30 min idle timeout).',
+      'session_not_found': `Session ID is wrong or session already closed (${Math.round(SESSION_IDLE_TIMEOUT_MS / 60000)} min idle timeout).`,
       'invalid_mind_key': 'Key is neither the configured local API key nor a valid Mind Key.',
       'auth_unavailable': 'Synapse is unreachable AND SSH_PROXY_API_KEY is not set. Set the env var to enable standalone mode.',
       'target_not_found': 'No target registered with that name. Register via POST /targets.',
@@ -1212,7 +1223,7 @@ curl "https://ssh.proxy.schaefer.zone/SESSION_ID/close?key=$SSH_PROXY_API_KEY"</
 <h2>Common Errors</h2>
 <div class="err"><strong>"Cannot parse privateKey: Unsupported key format"</strong><br>Send privateKey as <strong>RAW PEM string</strong>, not base64.</div>
 <div class="err"><strong>"All configured authentication methods failed"</strong><br>Your privateKey is malformed. Make sure newlines are real.</div>
-<div class="err"><strong>"session_not_found"</strong><br>Session ID is wrong or session already closed (30 min idle timeout).</div>
+<div class="err"><strong>"session_not_found"</strong><br>Session ID is wrong or session already closed (4h idle timeout, configurable via SESSION_IDLE_TIMEOUT_MS).</div>
 <div class="err"><strong>"auth_unavailable"</strong><br>Synapse is unreachable and no local API key is configured. Set <code>SSH_PROXY_API_KEY</code>.</div>
 
 <h2>Alternative Formats</h2>
