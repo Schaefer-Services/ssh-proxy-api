@@ -1,6 +1,6 @@
 {
   "name": "ssh-proxy",
-  "version": "1.2.0",
+  "version": "1.5.0",
   "description": "SSH proxy for LLMs - persistent SSH sessions over HTTP (standalone or via Synapse)",
   "type": "module",
   "main": "server.js",

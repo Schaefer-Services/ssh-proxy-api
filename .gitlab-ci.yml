@@ -5,12 +5,14 @@ include:
 - project: schaeferms/ci-templates
   ref: main
   file: /templates/deploy-swarm.yml
+
 stages:
 - lint
 - test
 - build
-- publish
 - deploy
+- publish
+
 variables:
   DEPLOY_SERVICE_NAME: schaefer_ssh-proxy
   DEPLOY_HEALTH_URL: http://localhost:12900/health

@@ -31,7 +31,7 @@ const SESSION_IDLE_TIMEOUT_MS = parseInt(
   10
 );
 
-const VERSION = '1.4.2';
+const VERSION = '1.5.0';
 
 // ============================================================================
 // App Setup
@@ -762,6 +762,522 @@ async function handleConnect(req, reply) {
   return connectToTarget(target, reply);
 }
 
+// ============================================================================
+// SFTP File Transfer (download, upload, list directory, file stats)
+// ============================================================================
+// Uses the ssh2 client's built-in SFTP subsystem. All operations reuse the
+// existing SSH session — no new connection needed.
+//
+// Endpoints:
+//   POST /:id/sftp/download        — Download single file (JSON: {path, encoding?})
+//   GET  /:id/sftp/download        — Download via GET (?path=&encoding=&key=)
+//   POST /:id/sftp/download/batch  — Download multiple files (JSON: {paths, encoding?})
+//   POST /:id/sftp/upload          — Upload single file (JSON: {path, content, encoding?})
+//   GET  /:id/sftp/upload          — Upload via GET (?path=&content=&encoding=&key=)
+//   POST /:id/sftp/upload/batch    — Upload multiple files (JSON: {files: [{path, content, encoding?}]})
+//   GET  /:id/sftp/ls              — List directory (?path=&key=)
+//   GET  /:id/sftp/stat            — File metadata (?path=&key=)
+//   POST /:id/sftp/mkdir           — Create directory (JSON: {path})
+//   GET  /:id/sftp/mkdir           — Create directory via GET (?path=&key=)
+//   POST /:id/sftp/rm              — Delete file (JSON: {path})
+//   GET  /:id/sftp/rm              — Delete file via GET (?path=&key=)
+//   POST /:id/sftp/rename          — Rename/move file (JSON: {oldPath, newPath})
+// ============================================================================
+
+const SFTP_MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB — generous for config files, logs, scripts
+
+/** Get an SFTP session from an existing SSH client. Caches per session. */
+async function getSftpSession(sess, sessionId) {
+  if (sess._sftp && sess._sftpSessionActive) {
+    return sess._sftp;
+  }
+  return new Promise((resolve, reject) => {
+    sess.client.sftp((err, sftp) => {
+      if (err) return reject(new Error(`SFTP subsystem failed: ${err.message}`));
+      sess._sftp = sftp;
+      sess._sftpSessionActive = true;
+      // Mark SFTP session inactive when SSH client disconnects
+      sftp.on('close', () => { sess._sftpSessionActive = false; });
+      resolve(sftp);
+    });
+  });
+}
+
+// POST /:id/sftp/download + GET /:id/sftp/download
+// Download a single file from the remote server.
+// encoding: 'base64' (default for binary), 'text' (for text files, UTF-8 string)
+async function handleSftpDownload(req, reply) {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const { id } = req.params;
+  const sess = sessions.get(id);
+  if (!sess) return reply.code(404).send({ error: 'session_not_found' });
+
+  const source = req.body || {};
+  const q = req.query || {};
+  const filePath = source.path || q.path;
+  const encoding = source.encoding || q.encoding || 'base64'; // base64 | text
+
+  if (!filePath) return reply.code(400).send({ error: 'missing_path', message: 'Provide file path via POST {path} or GET ?path=' });
+
+  sess.lastActivity = Date.now();
+
+  try {
+    const sftp = await getSftpSession(sess, id);
+
+    // Get file stats first (check size)
+    const stat = await new Promise((resolve, reject) => {
+      sftp.stat(filePath, (err, stats) => { if (err) reject(err); else resolve(stats); });
+    });
+
+    if (stat.size > SFTP_MAX_FILE_SIZE) {
+      return reply.code(413).send({
+        error: 'file_too_large',
+        message: `File is ${Math.round(stat.size / 1024 / 1024)}MB — exceeds ${Math.round(SFTP_MAX_FILE_SIZE / 1024 / 1024)}MB limit. Use exec with cat/head/tail for large files.`,
+        file_size: stat.size,
+        max_size: SFTP_MAX_FILE_SIZE,
+      });
+    }
+
+    // Read the file
+    const fileContent = await new Promise((resolve, reject) => {
+      sftp.readFile(filePath, (err, buf) => { if (err) reject(err); else resolve(buf); });
+    });
+
+    const result = {
+      status: 'downloaded',
+      path: filePath,
+      size: fileContent.length,
+      encoding,
+      modified: stat.modifyTime,
+      mode: stat.mode,
+    };
+
+    if (encoding === 'text') {
+      result.content = fileContent.toString('utf-8');
+    } else {
+      result.content = fileContent.toString('base64');
+    }
+
+    return reply.send(result);
+  } catch (e) {
+    return reply.code(500).send({ error: 'sftp_download_failed', message: e.message, path: filePath });
+  }
+}
+
+// POST /:id/sftp/download/batch
+// Download multiple files in one request.
+async function handleSftpDownloadBatch(req, reply) {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const { id } = req.params;
+  const sess = sessions.get(id);
+  if (!sess) return reply.code(404).send({ error: 'session_not_found' });
+
+  const body = req.body || {};
+  const paths = body.paths;
+  const encoding = body.encoding || 'base64';
+
+  if (!paths || !Array.isArray(paths) || paths.length === 0) {
+    return reply.code(400).send({ error: 'missing_paths', message: 'Provide array of paths: {paths: ["file1", "file2"]}' });
+  }
+  if (paths.length > 20) {
+    return reply.code(400).send({ error: 'too_many_files', message: `Maximum 20 files per batch request. Got ${paths.length}.` });
+  }
+
+  sess.lastActivity = Date.now();
+
+  try {
+    const sftp = await getSftpSession(sess, id);
+    const files = [];
+
+    for (const filePath of paths) {
+      try {
+        const stat = await new Promise((resolve, reject) => {
+          sftp.stat(filePath, (err, stats) => { if (err) reject(err); else resolve(stats); });
+        });
+
+        if (stat.size > SFTP_MAX_FILE_SIZE) {
+          files.push({ path: filePath, status: 'skipped', error: `File too large (${Math.round(stat.size / 1024 / 1024)}MB)` });
+          continue;
+        }
+
+        const fileContent = await new Promise((resolve, reject) => {
+          sftp.readFile(filePath, (err, buf) => { if (err) reject(err); else resolve(buf); });
+        });
+
+        const entry = {
+          path: filePath,
+          status: 'downloaded',
+          size: fileContent.length,
+          encoding,
+          modified: stat.modifyTime,
+        };
+        if (encoding === 'text') {
+          entry.content = fileContent.toString('utf-8');
+        } else {
+          entry.content = fileContent.toString('base64');
+        }
+        files.push(entry);
+      } catch (e) {
+        files.push({ path: filePath, status: 'error', error: e.message });
+      }
+    }
+
+    return reply.send({ status: 'batch_download_complete', files, count: files.length, encoding });
+  } catch (e) {
+    return reply.code(500).send({ error: 'sftp_batch_failed', message: e.message });
+  }
+}
+
+// POST /:id/sftp/upload + GET /:id/sftp/upload
+// Upload a single file to the remote server.
+// encoding: 'base64' (default, content is base64-decoded), 'text' (content is UTF-8 string written directly)
+async function handleSftpUpload(req, reply) {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const { id } = req.params;
+  const sess = sessions.get(id);
+  if (!sess) return reply.code(404).send({ error: 'session_not_found' });
+
+  const source = req.body || {};
+  const q = req.query || {};
+  const filePath = source.path || q.path;
+  const content = source.content || q.content;
+  const encoding = source.encoding || q.encoding || 'base64';
+
+  if (!filePath) return reply.code(400).send({ error: 'missing_path', message: 'Provide file path (remote path to write to)' });
+  if (!content) return reply.code(400).send({ error: 'missing_content', message: 'Provide file content' });
+
+  sess.lastActivity = Date.now();
+
+  try {
+    const sftp = await getSftpSession(sess, id);
+
+    // Convert content to Buffer based on encoding
+    let buffer;
+    if (encoding === 'text') {
+      buffer = Buffer.from(content, 'utf-8');
+    } else {
+      buffer = Buffer.from(content, 'base64');
+    }
+
+    if (buffer.length > SFTP_MAX_FILE_SIZE) {
+      return reply.code(413).send({
+        error: 'payload_too_large',
+        message: `Upload payload is ${Math.round(buffer.length / 1024 / 1024)}MB — exceeds ${Math.round(SFTP_MAX_FILE_SIZE / 1024 / 1024)}MB limit.`,
+        payload_size: buffer.length,
+        max_size: SFTP_MAX_FILE_SIZE,
+      });
+    }
+
+    // Write the file — create parent dirs if needed via exec
+    // SFTP writeFile doesn't auto-create parent directories, so we use a helper
+    const parentDir = path.dirname(filePath);
+    if (parentDir !== '/' && parentDir !== '.') {
+      // Ensure parent directory exists (mkdir -p equivalent)
+      await new Promise((resolve) => {
+        sess.client.exec(`mkdir -p "${parentDir}"`, (err, stream) => {
+          if (err) { resolve(); return; }
+          stream.on('close', () => resolve());
+        });
+      });
+    }
+
+    await new Promise((resolve, reject) => {
+      sftp.writeFile(filePath, buffer, (err) => { if (err) reject(err); else resolve(); });
+    });
+
+    // Verify by reading stat
+    const stat = await new Promise((resolve, reject) => {
+      sftp.stat(filePath, (err, stats) => { if (err) reject(err); else resolve(stats); });
+    });
+
+    return reply.send({
+      status: 'uploaded',
+      path: filePath,
+      size: stat.size,
+      encoding,
+      modified: stat.modifyTime,
+      message: `File uploaded successfully to ${filePath}`,
+    });
+  } catch (e) {
+    return reply.code(500).send({ error: 'sftp_upload_failed', message: e.message, path: filePath });
+  }
+}
+
+// POST /:id/sftp/upload/batch
+// Upload multiple files in one request.
+async function handleSftpUploadBatch(req, reply) {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const { id } = req.params;
+  const sess = sessions.get(id);
+  if (!sess) return reply.code(404).send({ error: 'session_not_found' });
+
+  const body = req.body || {};
+  const files = body.files;
+
+  if (!files || !Array.isArray(files) || files.length === 0) {
+    return reply.code(400).send({ error: 'missing_files', message: 'Provide array: {files: [{path, content, encoding?}]}' });
+  }
+  if (files.length > 20) {
+    return reply.code(400).send({ error: 'too_many_files', message: `Maximum 20 files per batch. Got ${files.length}.` });
+  }
+
+  sess.lastActivity = Date.now();
+
+  try {
+    const sftp = await getSftpSession(sess, id);
+    const results = [];
+
+    // Collect all unique parent dirs for mkdir -p
+    const parentDirs = new Set();
+    for (const f of files) {
+      const parent = path.dirname(f.path);
+      if (parent !== '/' && parent !== '.') parentDirs.add(parent);
+    }
+
+    // Create all parent directories first (one mkdir -p command)
+    if (parentDirs.size > 0) {
+      const mkdirCmd = parentDirs.map(d => `mkdir -p "${d}"`).join('; ');
+      await new Promise((resolve) => {
+        sess.client.exec(mkdirCmd, (err, stream) => {
+          if (err) { resolve(); return; }
+          stream.on('close', () => resolve());
+        });
+      });
+    }
+
+    // Upload each file
+    for (const f of files) {
+      try {
+        if (!f.path || !f.content) {
+          results.push({ path: f.path || '(missing)', status: 'error', error: 'Missing path or content' });
+          continue;
+        }
+
+        const encoding = f.encoding || 'base64';
+        let buffer;
+        if (encoding === 'text') {
+          buffer = Buffer.from(f.content, 'utf-8');
+        } else {
+          buffer = Buffer.from(f.content, 'base64');
+        }
+
+        if (buffer.length > SFTP_MAX_FILE_SIZE) {
+          results.push({ path: f.path, status: 'error', error: `File too large (${Math.round(buffer.length / 1024 / 1024)}MB)` });
+          continue;
+        }
+
+        await new Promise((resolve, reject) => {
+          sftp.writeFile(f.path, buffer, (err) => { if (err) reject(err); else resolve(); });
+        });
+
+        // Verify
+        try {
+          const stat = await new Promise((resolve, reject) => {
+            sftp.stat(f.path, (err, stats) => { if (err) reject(err); else resolve(stats); });
+          });
+          results.push({ path: f.path, status: 'uploaded', size: stat.size, encoding });
+        } catch {
+          results.push({ path: f.path, status: 'uploaded', encoding });
+        }
+      } catch (e) {
+        results.push({ path: f.path, status: 'error', error: e.message });
+      }
+    }
+
+    return reply.send({ status: 'batch_upload_complete', files: results, count: results.length });
+  } catch (e) {
+    return reply.code(500).send({ error: 'sftp_batch_failed', message: e.message });
+  }
+}
+
+// GET /:id/sftp/ls
+// List directory contents (SFTP readdir).
+async function handleSftpLs(req, reply) {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const { id } = req.params;
+  const sess = sessions.get(id);
+  if (!sess) return reply.code(404).send({ error: 'session_not_found' });
+
+  const source = req.body || {};
+  const q = req.query || {};
+  const dirPath = source.path || q.path || '/';
+
+  sess.lastActivity = Date.now();
+
+  try {
+    const sftp = await getSftpSession(sess, id);
+    const entries = await new Promise((resolve, reject) => {
+      sftp.readdir(dirPath, (err, list) => { if (err) reject(err); else resolve(list); });
+    });
+
+    const files = entries.map(e => ({
+      name: e.filename,
+      longname: e.longname,
+      attrs: {
+        size: e.attrs.size,
+        mode: e.attrs.mode,
+        modifyTime: e.attrs.modifyTime,
+        accessTime: e.attrs.accessTime,
+        isDirectory: (e.attrs.mode & 0o40000) !== 0,
+        isFile: (e.attrs.mode & 0o100000) !== 0,
+        isSymlink: (e.attrs.mode & 0o120000) !== 0,
+      },
+    }));
+
+    return reply.send({ path: dirPath, entries: files, count: files.length });
+  } catch (e) {
+    return reply.code(500).send({ error: 'sftp_ls_failed', message: e.message, path: dirPath });
+  }
+}
+
+// GET /:id/sftp/stat
+// Get file/directory metadata.
+async function handleSftpStat(req, reply) {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const { id } = req.params;
+  const sess = sessions.get(id);
+  if (!sess) return reply.code(404).send({ error: 'session_not_found' });
+
+  const source = req.body || {};
+  const q = req.query || {};
+  const filePath = source.path || q.path;
+
+  if (!filePath) return reply.code(400).send({ error: 'missing_path', message: 'Provide file path' });
+
+  sess.lastActivity = Date.now();
+
+  try {
+    const sftp = await getSftpSession(sess, id);
+    const stat = await new Promise((resolve, reject) => {
+      sftp.stat(filePath, (err, stats) => { if (err) reject(err); else resolve(stats); });
+    });
+
+    return reply.send({
+      path: filePath,
+      size: stat.size,
+      mode: stat.mode,
+      modifyTime: stat.modifyTime,
+      accessTime: stat.accessTime,
+      isDirectory: (stat.mode & 0o40000) !== 0,
+      isFile: (stat.mode & 0o100000) !== 0,
+      isSymlink: (stat.mode & 0o120000) !== 0,
+      permissions: (stat.mode & 0o777).toString(8),
+    });
+  } catch (e) {
+    return reply.code(500).send({ error: 'sftp_stat_failed', message: e.message, path: filePath });
+  }
+}
+
+// POST /:id/sftp/mkdir + GET /:id/sftp/mkdir
+async function handleSftpMkdir(req, reply) {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const { id } = req.params;
+  const sess = sessions.get(id);
+  if (!sess) return reply.code(404).send({ error: 'session_not_found' });
+
+  const source = req.body || {};
+  const q = req.query || {};
+  const dirPath = source.path || q.path;
+
+  if (!dirPath) return reply.code(400).send({ error: 'missing_path', message: 'Provide directory path' });
+
+  sess.lastActivity = Date.now();
+
+  try {
+    // Use mkdir -p via exec for recursive creation (SFTP mkdir doesn't support -p)
+    await new Promise((resolve, reject) => {
+      sess.client.exec(`mkdir -p "${dirPath}"`, (err, stream) => {
+        if (err) return reject(err);
+        let output = '';
+        stream.on('data', (d) => { output += d.toString(); });
+        stream.stderr.on('data', (d) => { output += d.toString(); });
+        stream.on('close', (code) => {
+          if (code !== 0) return reject(new Error(`mkdir failed (exit ${code}): ${output}`));
+          resolve();
+        });
+      });
+    });
+
+    return reply.send({ status: 'created', path: dirPath, message: `Directory created: ${dirPath}` });
+  } catch (e) {
+    return reply.code(500).send({ error: 'sftp_mkdir_failed', message: e.message, path: dirPath });
+  }
+}
+
+// POST /:id/sftp/rm + GET /:id/sftp/rm
+async function handleSftpRm(req, reply) {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const { id } = req.params;
+  const sess = sessions.get(id);
+  if (!sess) return reply.code(404).send({ error: 'session_not_found' });
+
+  const source = req.body || {};
+  const q = req.query || {};
+  const filePath = source.path || q.path;
+
+  if (!filePath) return reply.code(400).send({ error: 'missing_path', message: 'Provide file path to delete' });
+
+  sess.lastActivity = Date.now();
+
+  try {
+    const sftp = await getSftpSession(sess, id);
+    await new Promise((resolve, reject) => {
+      sftp.unlink(filePath, (err) => { if (err) reject(err); else resolve(); });
+    });
+
+    return reply.send({ status: 'deleted', path: filePath, message: `File deleted: ${filePath}` });
+  } catch (e) {
+    return reply.code(500).send({ error: 'sftp_rm_failed', message: e.message, path: filePath });
+  }
+}
+
+// POST /:id/sftp/rename
+async function handleSftpRename(req, reply) {
+  const ok = await authMindKey(req, reply);
+  if (!ok) return;
+
+  const { id } = req.params;
+  const sess = sessions.get(id);
+  if (!sess) return reply.code(404).send({ error: 'session_not_found' });
+
+  const body = req.body || {};
+  const oldPath = body.oldPath || body.old_path;
+  const newPath = body.newPath || body.new_path;
+
+  if (!oldPath || !newPath) {
+    return reply.code(400).send({ error: 'missing_fields', required: ['oldPath', 'newPath'] });
+  }
+
+  sess.lastActivity = Date.now();
+
+  try {
+    const sftp = await getSftpSession(sess, id);
+    await new Promise((resolve, reject) => {
+      sftp.rename(oldPath, newPath, (err) => { if (err) reject(err); else resolve(); });
+    });
+
+    return reply.send({ status: 'renamed', oldPath, newPath, message: `Renamed ${oldPath} → ${newPath}` });
+  } catch (e) {
+    return reply.code(500).send({ error: 'sftp_rename_failed', message: e.message, oldPath, newPath });
+  }
+}
+
 // GET /health  (no auth — for Docker healthcheck)
 async function handleHealth(_req, reply) {
   // Count running vs completed execs for better monitoring
@@ -848,6 +1364,20 @@ const SSH_ENDPOINTS = {
     { method: 'GET', path: '/targets/:name/delete', description: 'Delete target via GET (?key=...) — alternative to DELETE for open-tool LLMs', open_tool: true },
     { method: 'POST', path: '/connect', description: 'Connect by target name (JSON body: {target})', open_tool: false },
     { method: 'GET', path: '/connect', description: 'GET alternative for /connect (?target=vps1)', open_tool: true },
+    // SFTP file transfer
+    { method: 'POST', path: '/:id/sftp/download', description: 'SFTP download single file (JSON: {path, encoding?}). encoding: base64 (default) or text.', open_tool: false },
+    { method: 'GET', path: '/:id/sftp/download', description: 'SFTP download via GET (?path=&encoding=&key=)', open_tool: true },
+    { method: 'POST', path: '/:id/sftp/download/batch', description: 'SFTP download multiple files (JSON: {paths: [...], encoding?}). Max 20 files.', open_tool: false },
+    { method: 'POST', path: '/:id/sftp/upload', description: 'SFTP upload single file (JSON: {path, content, encoding?}). encoding: base64 (default) or text.', open_tool: false },
+    { method: 'GET', path: '/:id/sftp/upload', description: 'SFTP upload via GET (?path=&content=&encoding=&key=)', open_tool: true },
+    { method: 'POST', path: '/:id/sftp/upload/batch', description: 'SFTP upload multiple files (JSON: {files: [{path, content, encoding?}]}). Max 20 files.', open_tool: false },
+    { method: 'GET', path: '/:id/sftp/ls', description: 'SFTP list directory (?path=/&key=)', open_tool: true },
+    { method: 'GET', path: '/:id/sftp/stat', description: 'SFTP file metadata (?path=&key=)', open_tool: true },
+    { method: 'POST', path: '/:id/sftp/mkdir', description: 'SFTP create directory (JSON: {path})', open_tool: false },
+    { method: 'GET', path: '/:id/sftp/mkdir', description: 'SFTP create directory via GET (?path=&key=)', open_tool: true },
+    { method: 'POST', path: '/:id/sftp/rm', description: 'SFTP delete file (JSON: {path})', open_tool: false },
+    { method: 'GET', path: '/:id/sftp/rm', description: 'SFTP delete file via GET (?path=&key=)', open_tool: true },
+    { method: 'POST', path: '/:id/sftp/rename', description: 'SFTP rename/move file (JSON: {oldPath, newPath})', open_tool: false },
     { method: 'GET', path: '/', description: 'HTML landing page (no auth)', open_tool: true },
   ],
   non_existent_paths: [
@@ -922,6 +1452,9 @@ open https://ssh.proxy.schaefer.zone/SESSION_ID/output?key=YOUR_KEY
 open https://ssh.proxy.schaefer.zone/SESSION_ID/close?key=YOUR_KEY
 open https://ssh.proxy.schaefer.zone/connect?target=vps1&key=YOUR_KEY
 open https://ssh.proxy.schaefer.zone/SESSION_ID/exec?command=hostname&key=YOUR_KEY
+open https://ssh.proxy.schaefer.zone/SESSION_ID/sftp/ls?path=/&key=YOUR_KEY
+open https://ssh.proxy.schaefer.zone/SESSION_ID/sftp/download?path=/etc/hosts&encoding=text&key=YOUR_KEY
+open https://ssh.proxy.schaefer.zone/SESSION_ID/sftp/upload?path=/tmp/test.txt&content=hello&encoding=text&key=YOUR_KEY
 open https://ssh.proxy.schaefer.zone/new?host=vps1.schaefer.zone&port=22&username=root&privateKey=...&key=YOUR_KEY
 open https://ssh.proxy.schaefer.zone/targets/create?name=vps1&host=...&username=root&privateKey=...&key=YOUR_KEY
 open https://ssh.proxy.schaefer.zone/targets/vps1/delete?key=YOUR_KEY
@@ -953,6 +1486,27 @@ open https://ssh.proxy.schaefer.zone/endpoints</code></pre>
   <tr><td><span class="method DELETE">DELETE</span></td><td><code>/:id</code></td><td>—</td><td>Close session</td></tr>
   <tr><td><span class="method GET">GET</span></td><td><code>/:id/close</code></td><td><code>/:id/close?key=...</code></td><td>Close session via GET</td></tr>
 </table>
+
+<h2>SFTP File Transfer</h2>
+<table>
+  <tr><th>Method</th><th>Path</th><th>open-tool URL</th><th>Description</th></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/:id/sftp/download</code></td><td>— (needs JSON body)</td><td>Download single file (JSON: {path, encoding?})</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/sftp/download</code></td><td><code>/:id/sftp/download?path=/etc/hosts&encoding=text&key=...</code></td><td>Download file via GET</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/:id/sftp/download/batch</code></td><td>— (needs JSON body)</td><td>Download multiple files (JSON: {paths, encoding?})</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/:id/sftp/upload</code></td><td>— (needs JSON body)</td><td>Upload single file (JSON: {path, content, encoding?})</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/sftp/upload</code></td><td><code>/:id/sftp/upload?path=/tmp/test.txt&content=hello&encoding=text&key=...</code></td><td>Upload file via GET</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/:id/sftp/upload/batch</code></td><td>— (needs JSON body)</td><td>Upload multiple files (JSON: {files: [{path, content}]})</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/sftp/ls</code></td><td><code>/:id/sftp/ls?path=/&key=...</code></td><td>List directory contents</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/sftp/stat</code></td><td><code>/:id/sftp/stat?path=/etc/hosts&key=...</code></td><td>File metadata (size, permissions, etc.)</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/:id/sftp/mkdir</code></td><td>— (needs JSON body)</td><td>Create directory (JSON: {path})</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/sftp/mkdir</code></td><td><code>/:id/sftp/mkdir?path=/tmp/newdir&key=...</code></td><td>Create directory via GET</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/:id/sftp/rm</code></td><td>— (needs JSON body)</td><td>Delete file (JSON: {path})</td></tr>
+  <tr><td><span class="method GET">GET</span></td><td><code>/:id/sftp/rm</code></td><td><code>/:id/sftp/rm?path=/tmp/old.txt&key=...</code></td><td>Delete file via GET</td></tr>
+  <tr><td><span class="method POST">POST</span></td><td><code>/:id/sftp/rename</code></td><td>— (needs JSON body)</td><td>Rename/move file (JSON: {oldPath, newPath})</td></tr>
+</table>
+
+<p class="muted"><strong>SFTP encoding:</strong> <code>base64</code> (default) — for binary files, images, etc. <code>text</code> — for text/UTF-8 files (configs, scripts, logs).<br>
+<strong>SFTP limits:</strong> Max 50MB per file. Max 20 files per batch request. Parent dirs are auto-created on upload.</p>
 <p class="muted">All paths also work with <code>/ssh/</code> prefix (e.g. <code>/ssh/targets</code>) for backward compatibility with the Synapse gateway.<br>
 <strong>Every endpoint supports both POST (JSON body) and GET (query params).</strong> Use POST with curl, use GET with DeepSeek's open tool.</p>
 
@@ -1025,6 +1579,10 @@ async function handleHelp(req, reply) {
       'All routes (except /health, /endpoints, /help, /) require Authorization header or ?key=',
       'Query-param auth: add ?key=KEY to any URL if you cannot set headers (e.g. DeepSeek open tool)',
       'Prefer /targets + /connect over /new — keeps privateKey out of every request',
+      'SFTP endpoints reuse the SSH session — no separate SFTP connection needed',
+      'SFTP encoding: base64 (default, for binary) or text (for UTF-8 configs/scripts/logs)',
+      'SFTP batch: max 20 files per request, max 50MB per file',
+      'SFTP upload auto-creates parent directories (mkdir -p)',
     ],
     endpoints: SSH_ENDPOINTS.endpoints,
     common_errors: {
@@ -1035,6 +1593,10 @@ async function handleHelp(req, reply) {
       'auth_unavailable': 'Synapse is unreachable AND SSH_PROXY_API_KEY is not set. Set the env var to enable standalone mode.',
       'target_not_found': 'No target registered with that name. Register via POST /targets.',
       'session_busy': '(removed in v1.4.0) — Sessions now support parallel execs. This error should no longer occur.',
+      'sftp_download_failed': 'SFTP operation failed. Check the remote path exists and the SSH user has read access.',
+      'sftp_upload_failed': 'SFTP upload failed. Check the remote directory exists (or auto-create with mkdir) and the SSH user has write access.',
+      'file_too_large': 'File exceeds the 50MB SFTP limit. Use exec with cat/head/tail for large files.',
+      'sftp_mkdir_failed': 'mkdir -p failed. Check path validity and permissions.',
     },
     typical_workflow: [
       'STANDALONE MODE with curl (recommended):',
@@ -1056,6 +1618,15 @@ async function handleHelp(req, reply) {
       'NOTE: All parameter-bearing endpoints accept BOTH POST (JSON body) and GET (query params).',
       'POST is preferred for curl/programmatic use (cleaner for large privateKey).',
       'GET is required for tools that can only open URLs (DeepSeek open tool).',
+      '',
+      'SFTP FILE TRANSFER WORKFLOW:',
+      '1. Create session (POST /connect or POST /new)',
+      '2. List files: GET /SESSION_ID/sftp/ls?path=/&key=KEY',
+      '3. Download file: GET /SESSION_ID/sftp/download?path=/etc/hosts&encoding=text&key=KEY',
+      '4. Upload file: POST /SESSION_ID/sftp/upload {path: "/tmp/test.txt", content: "hello", encoding: "text"}',
+      '5. Batch download: POST /SESSION_ID/sftp/download/batch {paths: ["file1", "file2"], encoding: "text"}',
+      '6. Batch upload: POST /SESSION_ID/sftp/upload/batch {files: [{path: "/tmp/a.txt", content: "..."}, {path: "/tmp/b.txt", content: "..."}]}',
+      '7. Close session: DELETE /SESSION_ID',
     ],
   };
 
@@ -1276,6 +1847,21 @@ function registerRoutes(prefix = '') {
   app.get(`${p}/targets/:name/delete`, handleTargetsDelete); // GET alternative (?key=...)
   app.post(`${p}/connect`, handleConnect);
   app.get(`${p}/connect`, handleConnect); // GET alternative (?target=...)
+
+  // SFTP file transfer routes
+  app.post(`${p}/:id/sftp/download`, handleSftpDownload);
+  app.get(`${p}/:id/sftp/download`, handleSftpDownload); // GET alternative (?path=&encoding=&key=)
+  app.post(`${p}/:id/sftp/download/batch`, handleSftpDownloadBatch);
+  app.post(`${p}/:id/sftp/upload`, handleSftpUpload);
+  app.get(`${p}/:id/sftp/upload`, handleSftpUpload); // GET alternative (?path=&content=&encoding=&key=)
+  app.post(`${p}/:id/sftp/upload/batch`, handleSftpUploadBatch);
+  app.get(`${p}/:id/sftp/ls`, handleSftpLs);
+  app.get(`${p}/:id/sftp/stat`, handleSftpStat);
+  app.post(`${p}/:id/sftp/mkdir`, handleSftpMkdir);
+  app.get(`${p}/:id/sftp/mkdir`, handleSftpMkdir); // GET alternative (?path=&key=)
+  app.post(`${p}/:id/sftp/rm`, handleSftpRm);
+  app.get(`${p}/:id/sftp/rm`, handleSftpRm); // GET alternative (?path=&key=)
+  app.post(`${p}/:id/sftp/rename`, handleSftpRename);
 }
 
 // Standalone routes (no prefix — preferred for direct access)
