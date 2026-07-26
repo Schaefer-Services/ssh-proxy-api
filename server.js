@@ -1044,7 +1044,7 @@ async function handleSftpUploadBatch(req, reply) {
 
     // Create all parent directories first (one mkdir -p command)
     if (parentDirs.size > 0) {
-      const mkdirCmd = parentDirs.map(d => `mkdir -p "${d}"`).join('; ');
+      const mkdirCmd = [...parentDirs].map(d => `mkdir -p "${d}"`).join('; ');
       await new Promise((resolve) => {
         sess.client.exec(mkdirCmd, (err, stream) => {
           if (err) { resolve(); return; }
